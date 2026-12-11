@@ -73,7 +73,7 @@ A subnet is **public only because its route table points 0.0.0.0/0 to an IGW**; 
 
 ### Outbound-only IPv6 with Egress-Only IGW
 
-For IPv6, every address is public. Use an **Egress-Only Internet Gateway** so internal hosts can initiate outbound IPv6 connections while remaining unreachable from the internet.
+IPv6 addresses are globally unique, but internet reachability depends on routes and security controls. Use an **Egress-Only Internet Gateway** route for outbound-only IPv6 access; it blocks internet-initiated connections.
 
 ---
 
@@ -92,6 +92,10 @@ Production pattern:
 - Use **Security Groups** as the primary firewall (fine-grained, least privilege).
 - Use **NACLs** as coarse subnet-level guardrails (e.g., block known bad IP ranges).
 
+### NACL evaluation trap
+
+NACL rules are evaluated starting from the lowest rule number; the **first matching rule wins**, regardless of any higher-numbered rule that would otherwise contradict it. A broad `ALLOW` at a low rule number (for example, allow `0.0.0.0/0` on 443 at rule 100) silently defeats a `DENY` added afterward at a higher number (rule 200). Place explicit `DENY` rules at a lower number than any broad `ALLOW` they must override, and verify by rule number, not by creation order.
+
 ---
 
 ## 4. VPC Connectivity Options
@@ -108,6 +112,7 @@ VPC A (10.0.0.0/16)          VPC B (172.31.0.0/16)
 - **Non-transitive**: A↔B and B↔C does **not** mean A↔C.
 - **No overlapping CIDRs** between peered VPCs.
 - Routes and Security Groups must be configured on both sides.
+- **Q: Can two VPCs with identical CIDR blocks coexist in the same AWS account?** **A:** Yes. AWS does not block creating VPCs with overlapping or identical CIDRs; the conflict only surfaces when you attempt to connect them (peering, Transit Gateway attachment, or a shared VPN/Direct Connect path), all of which require non-overlapping routes. Plan non-overlapping ranges upfront if there is any realistic chance the VPCs will need to connect later, rather than assuming overlap is safe just because nothing has failed yet.
 
 ### AWS Transit Gateway (TGW)
 
@@ -124,6 +129,15 @@ TGW is a regional cloud router that supports transitive routing. Key capabilitie
 - Attachments: VPC, VPN, Direct Connect Gateway, cross-Region peering.
 - **Route tables per attachment**: implement segmentation (prod vs dev, shared services spoke model).
 - Cross-Region peering uses AWS backbone with encrypted traffic.
+- A VPC attachment routes only through subnets enabled in the same AZ; traffic to an AZ without an enabled subnet cannot reach the TGW from that AZ.
+
+### TGW Appliance Mode and symmetric routing
+
+By default, TGW keeps a flow's egress traffic in its originating AZ but does not guarantee the return path uses the same appliance instance when a multi-AZ inspection VPC is involved. Stateful appliances (firewalls, IDS/IPS) then see only one direction of a flow and drop it.
+
+- **Appliance Mode**, enabled on the inspection VPC's attachment, pins both directions of a flow to the same AZ's appliance for the life of the flow, including internet-bound traffic.
+- Appliance Mode requires route propagation enabled on the attachment's TGW route table; without it, TGW falls back to flow-hash AZ selection and same-AZ traffic can cross AZs unexpectedly.
+- Deploy an appliance instance in every AZ used by Appliance Mode; a single-AZ appliance reintroduces a cross-AZ dependency for flows originating elsewhere.
 
 ### AWS PrivateLink and VPC Endpoints
 
@@ -252,9 +266,19 @@ For VPC-to-VPC or on-prem-to-VPC name resolution, use:
 - **Outbound endpoints + resolver rules**: VPC can forward queries to on-prem DNS.
 - **Private hosted zone associations**: share zones across accounts/VPCs.
 
+### Cross-account private hosted zone association
+
+A private hosted zone (PHZ) is associated with specific VPCs; association does not cross accounts automatically. To let a VPC in Account B resolve a PHZ owned by Account A:
+
+1. In Account A (the PHZ owner), create a VPC association authorization naming Account B's VPC.
+2. In Account B, associate that VPC with Account A's hosted zone; the authorization must exist first or the association request fails.
+3. Repeat the authorization per VPC; one authorization does not cover every VPC in the consuming account.
+
+For many spoke VPCs, prefer centrally shared PHZs or Route 53 Profiles over per-VPC authorization sprawl.
+
 ### Staff trap: DNS TTL and failover
 
-DNS failover is **not instantaneous** because clients cache records. Combine Route 53 health checks with low TTLs, but expect propagation delays measured in seconds-to-minutes.
+DNS failover is **not instantaneous** because health detection and resolver/client caching affect timing. Low TTLs can help, but do not assume every client observes a change at the TTL boundary.
 
 ---
 
@@ -275,11 +299,25 @@ Frankfurt Edge Location
 ```
 
 Key behaviors:
-- **Origins**: S3, ALB, EC2, API Gateway, Lambda@Edge, custom HTTP servers.
+- **Origins**: S3, ALB, EC2, API Gateway, custom HTTP servers. Lambda@Edge is a function associated with CloudFront events, not an origin.
 - **Cache policies**: TTL, query string, headers, cookies.
 - **Origin request policies**: what to forward to origin.
 - **Field-level encryption / signed URLs**: protect private content.
 - **WAF integration**: block attacks at the edge.
+
+### Recovering the real viewer IP behind CloudFront
+
+CloudFront terminates the viewer's TCP connection, so a custom origin sees CloudFront's edge IP as the source address unless the viewer IP is forwarded explicitly:
+- CloudFront adds (or appends to) an `X-Forwarded-For` header containing the viewer's IP before the edge server's own IP.
+- Read the **left-most** address in `X-Forwarded-For` as the viewer IP; anything a downstream proxy (ALB, API Gateway) appends lands after it.
+- Do not restrict access by the address CloudFront forwards to the origin without validating it came through CloudFront; an unrestricted origin lets a caller spoof `X-Forwarded-For` directly.
+
+### Restricting a custom origin to CloudFront only
+
+An ALB or EC2 origin with a public listener can still be reached directly, bypassing CloudFront/WAF, unless access is restricted:
+- Scope the origin's security group to the AWS-managed CloudFront origin-facing prefix list instead of `0.0.0.0/0`.
+- Add a CloudFront origin custom header with a secret value, and reject requests at the origin (listener rule or application check) that lack it.
+- For an S3 origin, use Origin Access Control instead; a prefix-list/secret-header pattern is for non-S3 custom origins.
 
 ### Global Accelerator
 
@@ -325,8 +363,8 @@ Use Global Accelerator when:
 ### Network Load Balancer (NLB)
 
 - Layer 4 (TCP/UDP/TLS).
-- Extreme performance, low latency, millions of RPS.
-- Preserves client IP.
+- Designed for high-throughput, low-latency Layer 4 traffic; avoid assuming a fixed requests-per-second guarantee.
+- Client IP preservation depends on target type, protocol, and target-group settings.
 - Static IP per AZ.
 - Targets: EC2, IP, ALB, ECS/EKS.
 
@@ -345,6 +383,17 @@ Use Global Accelerator when:
 | Throttling/auth | Basic | No | Built-in |
 | Latency | Low | Ultra-low | Slightly higher |
 | Use case | Microservices HTTP | TCP/VoIP/gaming | Serverless APIs, external developers |
+
+### Tiered load balancers: public-facing vs internal
+
+Not every load balancer belongs on the internet. A common pattern puts an internet-facing load balancer in front of an edge/API tier, then a second, internal (no public IP, resolved only inside the VPC) load balancer in front of a backend tier that only the edge tier should reach:
+
+```text
+Internet -> public ALB -> frontend/API service -> internal ALB -> backend services
+```
+
+- The internal ALB's security group allows traffic only from the frontend tier's security group, not from the internet or the public ALB's listener directly.
+- This differs from a CloudFront VPC-origin design: here the internal load balancer fronts a private backend tier reached only from inside the VPC, not from the edge.
 
 ---
 
@@ -437,7 +486,7 @@ Best practices:
 
 ## 11. IPv6 Considerations
 
-- IPv6 addresses in AWS are **public by default**. Use egress-only IGW for outbound-only private subnets.
+- IPv6 addresses are globally unique; routes, security groups, and NACLs determine reachability. Use an egress-only IGW route for outbound-only access.
 - Dual-stack VPCs use both IPv4 and IPv6.
 - IPv6 CIDRs are /56 from AWS; subnets are /64.
 - Security Groups and NACLs can have separate IPv6 rules.
@@ -546,6 +595,20 @@ Staff point: VPC-per-tenant limits blast radius but increases operational overhe
 
 ## 14. Hybrid and Zero-Trust Networking
 
+### Zero-trust, least-privilege VPC segmentation
+
+"Inside the VPC" is not an implicit trust boundary. Chain security groups so each hop allows only the specific caller and port it needs, with everything else denied by the default-deny posture:
+
+```text
+Internet -> WAF -> ALB (SG: 443 from internet)
+         -> App tier (SG: 8080 from ALB's SG only)
+         -> DB tier (SG: 5432 from App tier's SG only)
+```
+
+- Reference source/destination by **security group ID**, not CIDR ranges, so the rule still holds as instances scale or move across subnets.
+- The internet can reach only the ALB's listener port; the app tier is unreachable directly from the internet, and the DB tier is unreachable from anything but the app tier.
+- This is a VPC-internal segmentation pattern; it complements, and is distinct from, SASE-style zero trust for external/remote-worker access below.
+
 ### SASE / Zero Trust hybrid access
 
 ```text
@@ -587,7 +650,7 @@ Always plan dual DX locations and use BGP for automatic failover.
 
 - VPC CIDR: `/16` to `/28`.
 - Subnet CIDR: same range as VPC.
-- AWS reserves **5 IP addresses** per subnet (network, broadcast, .1 router, .2 DNS, .3 future, .255 last).
+- AWS reserves **5 IP addresses** per subnet: the first four (network address, `.1` VPC router, `.2` DNS server, `.3` reserved for future use) plus the last address in the range (network broadcast, not supported in a VPC but still reserved).
 - A `/24` subnet has only **251 usable IP addresses**.
 
 ### IPAM (IP Address Manager)
@@ -612,12 +675,13 @@ EKS pods consume VPC IPs. A `/22` pod subnet can exhaust quickly. Solutions:
 - **Subnet size**: a `/24` gives only 251 usable IPs; EKS clusters can exhaust IPs fast.
 - **Implicit router**: the VPC router handles all routing; you do not manage it directly.
 - **NACL return traffic**: stateless, so ephemeral port ranges must be allowed.
-- **NAT Gateway per AZ**: a single NAT in one AZ is a single point of failure for cross-AZ egress. Use one NAT per AZ.
+- **NAT Gateway per AZ**: routing multiple AZs through one NAT creates a cross-AZ dependency and transfer cost. Use per-AZ NAT gateways when zonal egress resilience is required.
+- **Fixed outbound source IP**: a per-AZ NAT design means each AZ egresses with a different Elastic IP, which breaks a downstream allowlist expecting one static IP. When a third party requires a single fixed source IP for outbound calls, route that traffic through one NAT gateway (with its Elastic IP) or a dedicated egress path instead of per-AZ NAT, accepting the single-AZ dependency it reintroduces for that path.
 
 ### Connectivity
 - **VPC Peering is not transitive**; do not build a large mesh.
 - **TGW cross-Region peering** incurs data-transfer charges.
-- **PrivateLink endpoint AZs** must be in the same AZ as consumers to avoid cross-AZ charges.
+- **Interface endpoint AZs**: provide endpoint ENIs in the workload AZs where practical; cross-AZ endpoint traffic can add cost and a zonal dependency. Compare AZ IDs across accounts.
 - **Direct Connect** does not provide automatic redundancy; plan for dual locations.
 - **Unused Elastic IPs** are charged if not attached.
 
@@ -626,10 +690,10 @@ EKS pods consume VPC IPs. A `/22` pod subnet can exhaust quickly. Solutions:
 - **TTL** determines failover speed; balancing TTL with query cost is key.
 
 ### Edge
-- **CloudFront cache invalidations** cost money; design cache keys carefully.
+- **CloudFront cache invalidations** can incur charges above the included allowance; design cache keys and TTLs carefully.
 - **CloudFront origin failover** requires origin groups.
 - **Global Accelerator** routes by health check; still consider data sovereignty.
-- **WAF rate-based rules** require at least 100 requests in 5 minutes; sudden low-volume attacks may not trigger.
+- **WAF rate-based rules** use a configurable evaluation window and request threshold; they are not a precise per-second limiter.
 
 ---
 
@@ -760,7 +824,7 @@ When to use which:
 | **NS** | Delegates DNS to nameservers |
 | **Alias** | AWS-specific; maps an apex/domain to an AWS resource (ELB, CloudFront, S3 website) |
 
-Staff note: Prefer **Alias records** for AWS targets — they are free, follow target health, and work at the zone apex.
+Staff note: Alias records can be used at the zone apex. Queries for aliases to supported AWS resources are not charged; target health affects routing only when supported and configured.
 
 ### Route 53 Resolver endpoints and rules
 
@@ -799,15 +863,13 @@ On-Prem DNS forwarder
 | Feature | CloudFront Functions | Lambda@Edge |
 |---|---|---|
 | Runtime | Lightweight JavaScript | Node.js / Python |
-| Scale | Millions per second | Regional (Lambda) scale |
-| Latency | Sub-millisecond | Tens to hundreds of milliseconds |
+| Execution | Lightweight logic at CloudFront edge | More complex logic at CloudFront edge |
 | Use case | Header manipulation, URL rewrites, cache-key changes | Complex logic, body transforms, external service calls |
-| Cost | Very low | Per invocation |
 
 ### AWS WAF rule types and WebACL structure
 
 - **Managed rule groups**: AWS Managed Rules (baseline, known bad inputs, SQLi, LFI/RFI), partner rules.
-- **Rate-based rules**: track IPs that exceed a request threshold (minimum 100 requests in 5 minutes).
+- **Rate-based rules**: count matching requests over a configurable evaluation window and apply the configured action after the threshold is exceeded; not a precise per-second limiter.
 - **Custom rules**: match URI, query string, body, headers, geo-location, IP sets.
 - **Bot Control / Account Takeover Prevention**: managed rules for bot mitigation.
 - **WebACL capacity units (WCU)**: each rule consumes capacity; WebACL has a hard capacity limit.

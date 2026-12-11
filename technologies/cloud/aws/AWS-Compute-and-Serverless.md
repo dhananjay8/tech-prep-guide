@@ -47,6 +47,18 @@ Key staff points:
 | **Placement group** | Cluster (same rack, low latency), Spread (separate hardware), Partition (isolated fault domains) |
 | **On-Demand / Spot / Reserved / Savings Plans** | Purchase trade-offs: flexibility vs cost vs commitment |
 
+### Instance family selection
+
+| Family prefix | Optimized for | Typical workload |
+|---|---|---|
+| **M** (general purpose) | Balanced CPU/memory | Web/app servers, small-to-mid databases |
+| **C** (compute optimized) | High CPU-to-memory ratio | Batch processing, media transcoding, HPC |
+| **R** (memory optimized) | High memory-to-CPU ratio | In-memory caches, large databases, analytics |
+| **G / P** (accelerated computing) | GPU | ML training/inference, graphics rendering |
+| **Graviton (ARM, any family)** | Price/performance | Workloads validated on ARM; often a lower-cost swap for an equivalent x86 instance |
+
+Pick the family from the actual bottleneck (CPU, memory, GPU) in profiling data, not from a workload label alone; validate Graviton compatibility (runtime, native dependencies) before migrating.
+
 ### EC2 storage attached to instances
 
 | Storage | Persistence | Scope | Use Case |
@@ -110,7 +122,7 @@ Lambda creates one new execution environment per concurrent request. **Each envi
 | Control | What It Does |
 |---|---|
 | **Account concurrency limit** | Default 1,000 per Region (can be raised) |
-| **Burst concurrency** | Initial burst up to account-dependent quota, then scales at 500/min unless provisioned |
+| **Burst concurrency** | Scales by up to 1,000 new execution environments every 10 seconds per function (about 6,000/min), until the function/account concurrency limit is reached |
 | **Reserved concurrency** | Guarantees a function a slice of the account pool; also caps it |
 | **Provisioned concurrency** | Pre-initialized warm environments; removes cold start |
 | **SnapStart (Java)** | Pre-initializes and snapshots a function; restores on invoke |
@@ -249,6 +261,16 @@ Hard gotchas:
 - **EC2 node groups need IP capacity**; large clusters may exhaust VPC CIDR unless using prefix delegation.
 - **Bottlerocket** is purpose-built for containers; no SSH, immutable root, A/B updates.
 
+### AWS App Runner: the "just give me a URL" container option
+
+App Runner is a fully managed container service that takes a container image (or source repository) and produces a running, auto-scaled, TLS-terminated HTTPS service — with no ALB, ECS cluster, task definition, or VPC to configure by default.
+
+- Auto scaling is governed by an `AutoScalingConfiguration`: **max concurrency** per instance (when exceeded, App Runner scales out), **min size** (instances always provisioned — some actively serving traffic, the remainder a warm, cost-reduced reserve you pay memory-only for), and **max size**.
+- VPC access is **not enabled by default**; outbound access to private resources (an RDS instance in a VPC, for example) requires an explicit **VPC Connector**, built on the same Hyperplane networking technology behind NAT Gateway, NLB, and PrivateLink. Adding a VPC Connector introduces a one-time 2-5 minute startup latency while it becomes ready, and it must be attached to private subnets (public subnets cause the service to fail or roll back).
+- App Runner sits deliberately between Lambda and Fargate in operational depth: less configuration than Fargate/ECS (no cluster, no task definitions, no ALB to wire up), but less fine-grained control (no WebSocket support, no gRPC, no DaemonSet/sidecar model, single-region per service).
+- **Q: When would App Runner beat Fargate for a containerized API?** **A:** When the team wants the fastest path from a container image to a public HTTPS endpoint with built-in scaling and TLS, and doesn't need VPC-level network control, WebSocket/gRPC support, or ECS-specific features (task-level IAM granularity, DaemonSets, custom networking modes); reach for Fargate once any of those requirements appears.
+- **Q: Does adding a VPC Connector to App Runner make it equivalent to Fargate in a VPC?** **A:** Not fully — it grants outbound network reachability into the VPC, but App Runner still manages the underlying compute/scaling itself with less configurability than an ECS/Fargate service, and the VPC Connector startup latency is a one-time cost Fargate's `awsvpc` networking mode doesn't impose in the same way.
+
 ---
 
 ## 4. Compute Service Trade-Offs
@@ -256,11 +278,30 @@ Hard gotchas:
 | Workload Pattern | Recommended Service | Why |
 |---|---|---|
 | Short event-driven tasks (<15 min) | Lambda | Lowest operational overhead |
-| Containerized microservices | ECS/EKS on EC2 or Fargate | Full container lifecycle control |
+| Containerized API, fastest path to a public HTTPS endpoint, minimal config | App Runner | Auto-scaling, TLS, and load balancing built in with no cluster/ALB to manage |
+| Containerized microservices needing full networking/scheduling control | ECS/EKS on EC2 or Fargate | Full container lifecycle control |
 | Long-running compute, databases | EC2 | Full OS control, predictable cost |
 | Batch/HPC | EC2 Spot + AWS Batch | Cost-efficient for fault-tolerant batch |
+| Small application or VM with simplified setup and bundled pricing | Lightsail | Easier to start, but fewer advanced networking and infrastructure controls |
 | Kubernetes-native apps | EKS | Standard APIs, portability |
 | Windows / legacy lift-and-shift | ECS or EC2 | Better Windows support |
+
+### Production-grade decision patterns
+
+| Production scenario | Recommended service | Reasoning |
+|---|---|---|
+| Public-facing REST API, bursty traffic, team wants minimal ops burden, no VPC-private dependency | App Runner | Container image to running HTTPS service fastest, with built-in auto-scaling; avoids ALB/ECS configuration entirely |
+| Public-facing REST API needing WebSocket, gRPC, custom networking modes, or strict per-tenant pod isolation | ECS/EKS on Fargate | App Runner doesn't support WebSocket/gRPC; Fargate provides `awsvpc` networking and per-task isolation |
+| Multi-tenant platform needing custom schedulers, service mesh, CRDs, or multi-cloud portability | EKS | Only option offering Kubernetes-native primitives at this depth |
+| Latency-sensitive, high-throughput backend with a persistent DB connection pool | EC2 or Fargate (resident process) | Avoids the cold-start/connection-pool-churn risk of a per-invocation or scale-to-zero model; a resident process establishes the pool once at startup |
+| Spiky, infrequent event processing (S3 events, queue messages, scheduled jobs) | Lambda | Pay-per-invocation billing fits genuinely intermittent load; avoids paying for idle capacity |
+| Multi-step business workflow needing retries, compensation, human-in-the-loop approval | Step Functions (optionally invoking Lambda/ECS tasks) | Built-in state machine, retries, and visual execution history; avoids hand-rolling orchestration logic |
+| Batch/ML training job, GPU or large memory, fault-tolerant and interruptible | EC2 Spot + AWS Batch | Lowest cost for non-interactive, restartable compute; full control over GPU instance types |
+| Internal admin tool or low-traffic utility API, minimal engineering investment desired | App Runner or Lambda behind API Gateway | Lowest total operational and cost footprint for a workload that doesn't justify an ECS/EKS cluster |
+| Legacy Windows application being lifted into containers or VMs | ECS (Windows containers on EC2) or EC2 directly | EKS has limited Windows container support and none on Fargate; App Runner doesn't support Windows containers at all |
+
+- **Q: For the "multi-tenant platform" row, why not App Runner or ECS with per-tenant services instead of EKS?** **A:** ECS/App Runner can isolate tenants at the service/task level, which is sufficient for many SaaS designs; reach for EKS specifically when a tenant requires NetworkPolicy-level isolation, a custom scheduler, or Kubernetes APIs/CRDs those services don't expose — not merely because Kubernetes is the more commonly cited "scalable" option.
+- **Q: Is "avoid cold starts" always sufficient reason to rule out Lambda?** **A:** No — quantify it against the actual latency budget. A cold start of a few hundred milliseconds on an infrequently called internal endpoint is often irrelevant; a cold start on a customer-facing checkout API's p99 latency budget is not. Decide from a measured requirement, not a blanket "serverless is unpredictable" assumption.
 
 ---
 
@@ -488,7 +529,8 @@ Compute needs durable, shared, and archival storage. The primary AWS storage ser
 | Service | Durability | Availability | Notes |
 |---|---|---|---|
 | S3 Standard | 99.999999999% (11 9s) | 99.99% | Regional redundancy |
-| EBS | 99.999% | 99.99% (AZ) | Snapshot for cross-AZ/Region DR |
+| EBS gp2/gp3 | 99.8%-99.9% (AFR <= 0.2%) | 99.99% (AZ) | Snapshot for cross-AZ/Region DR |
+| EBS io1/io2 | Designed for higher durability than gp2/gp3 | 99.99% (AZ) | Latency-sensitive databases; still snapshot for cross-AZ/Region DR |
 | EFS | 11 9s | 99.99% | Regional, multi-AZ |
 | Glacier | 11 9s | 99.99% | Retrieval jobs |
 
@@ -503,6 +545,8 @@ Compute needs durable, shared, and archival storage. The primary AWS storage ser
 | Windows home shares | FSx for Windows |
 | AI/ML training data | FSx for Lustre or S3 + Mountpoint |
 | 7-year compliance archive | Glacier Deep Archive |
+| Online transfer or recurring synchronization from on-premises storage | AWS DataSync |
+| Large offline data transfer or supported edge use case | AWS Snow Family; confirm current device and regional availability |
 
 ---
 
@@ -546,6 +590,15 @@ Redis
 ---
 
 ## 12. Lambda CI/CD, Deployment, and Lambda@Edge
+
+| Need | Starting service | Role |
+|---|---|---|
+| Build and test | CodeBuild or an existing CI runner | Produces a tested artifact |
+| Coordinate release stages | CodePipeline or an existing CI/CD platform | Orchestrates source, build, approval, and deployment stages |
+| Deploy application revisions | CodeDeploy or service-native deployment controls | Applies supported deployment strategies and rollback behavior |
+| Provision infrastructure | CloudFormation or AWS CDK | CDK synthesizes CloudFormation; review changes and drift before deployment |
+
+Keep the build artifact immutable, scope deployment roles to the target environment, and gate promotion on health signals.
 
 ### Lambda deployment lifecycle
 

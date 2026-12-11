@@ -1,6 +1,6 @@
 # Sequence Diagram Guide
 
-Use these Mermaid sequence diagrams to explain **runtime behavior**, **deployment flow**, and **failure handling**.
+Explain **runtime behavior**, **deployment flow**, and **failure handling** as ordered interactions.
 
 ## Role-Based Interview Tracks
 
@@ -10,7 +10,7 @@ Use these Mermaid sequence diagrams to explain **runtime behavior**, **deploymen
 - Deep dive into runtime bottlenecks (cache/database/concurrency/queue lag).
 
 ### Cloud Architect
-- Start with multi-region or FortiRecon sequences.
+- Start with a multi-region or event-processing sequence.
 - Add one workload-specific runtime flow (Azure AKS, AWS serverless, etc.).
 - Emphasize isolation boundaries, RTO/RPO trade-offs, and governance controls.
 
@@ -22,12 +22,26 @@ Use these Mermaid sequence diagrams to explain **runtime behavior**, **deploymen
 4. Mention one scale bottleneck and mitigation.
 5. Close with one explicit trade-off and a phased simplification path.
 
-## Sequence Index
+## Azure AKS: deployment and runtime
 
-| Diagram | Best Use Case | Key Concepts |
-|---|---|---|
-| [Azure-AKS-Sequence.md](../azure/diagrams/compute/Azure-AKS-Sequence.md) | Azure enterprise AKS deployment | Front Door Private Link, Gateway API ingress, private AKS rollout and recovery |
-| [FortiRecon-Event-Pipeline-Sequence.md](../../../interview-prep/companies/FortiRecon/FortiRecon-Event-Pipeline-Sequence.md) | Security data platform design | Discovery, stream correlation, idempotent alerting |
+1. CI authenticates by federation, builds and scans an image, signs it, and publishes an immutable digest.
+2. A private-network-connected runner or in-cluster reconciler applies a reviewed deployment to the AKS API. Admission policies and readiness checks gate rollout.
+3. Client -> Front Door/WAF -> supported Private Link origin -> internal ingress -> ready pod -> private database. The pod uses its workload identity; the kubelet's registry-pull identity is separate.
+4. Monitor latency, errors, saturation, and deployment health. Stop or roll back an unhealthy release; database migrations must remain compatible with both versions.
+
+## Event processing: delivery and failure
+
+1. A producer commits its business update and an outbox event in one transaction.
+2. A relay publishes the event; a queue or stream delivers it to consumers.
+3. A consumer validates and processes the event, atomically recording local deduplication with local effects, then acknowledges it.
+4. A crash before acknowledgment can cause redelivery. Retry with bounds, quarantine poison events, and replay using stable IDs. For external effects, use provider idempotency keys and reconciliation.
+
+## Regional recovery sequence
+
+1. Detect impairment and fence unsafe writes and workers in the old region.
+2. Assess replica lag and accepted loss; promote or restore data, then validate the authoritative writer.
+3. Verify target-region capacity, identities, network, and application health. Shift traffic and re-enable writes deliberately.
+4. Reconcile missing or duplicate work. Fail back only as a separate tested migration.
 
 ## Staff-Level Prompt Checklist
 

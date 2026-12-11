@@ -48,8 +48,3 @@ service. Complete only after durable success.
 No. Sessions order messages within a session key; broker duplicate detection
 is limited to its configured window. Retries and downstream side effects still
 require application-level safety.
-
-## Sources
-
-- <https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-message-loss-and-duplicates>
-- <https://learn.microsoft.com/en-us/azure/architecture/databases/guide/transactional-out-box-cosmos>

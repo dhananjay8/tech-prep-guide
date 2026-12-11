@@ -2,17 +2,19 @@
 
 ## 1. Messaging vs Streaming vs Event Bus
 
-AWS offers purpose-built integration services. Choosing the right one depends on coupling, ordering, replay, throughput, and operational model.
-
 | Pattern | Characteristics | AWS Services |
 |---|---|---|
 | **Queue** | Point-to-point, durable buffer, pull model | SQS |
 | **Pub/sub fan-out** | One message, many subscribers | SNS |
-| **Event bus / routing** | Content-based rules, schema-aware | EventBridge |
+| **Event bus / routing** | Filtered delivery to targets/subscribers | EventBridge; distinguish Classic and newer Custom buses |
 | **Stream / log** | Ordered, replayable, high throughput | Kinesis Data Streams, MSK |
-| **Workflow** | Orchestrated multi-step processes | Step Functions |
+| **Broker migration** | Preserve supported ActiveMQ/RabbitMQ protocols | Amazon MQ |
+| **Buffered stream delivery** | Deliver batches to storage/analytics destinations | Amazon Data Firehose |
+| **Stream processing** | Stateful windows, joins, and transformations | Amazon Managed Service for Apache Flink |
+| **Application workflow** | Orchestrated multi-step processes | Step Functions, Lambda durable functions |
+| **Data workflow** | Dependency-driven batch/data jobs | Amazon MWAA, AWS Glue workflows |
 
-Most production systems use a combination: **EventBridge routes, SNS fans out, SQS buffers, Kinesis streams, Step Functions orchestrates**.
+Name the required model first. A router, a retained log, a stream processor, and an orchestrator solve different problems and can be combined.
 
 ---
 
@@ -47,7 +49,8 @@ SQS Queue
 - **Dead-letter queue (DLQ)**: a source-queue redrive policy moves repeatedly received messages to a compatible DLQ for inspection.
 - **Long polling**: `WaitTimeSeconds > 0` reduces empty responses and cost.
 - **Batching**: `SendMessageBatch`, `ReceiveMessage` up to 10 messages per call.
-- **Delay queues / message timers**: delay visibility up to 15 minutes.
+- **Delay queues / message timers**: delay visibility up to 15 minutes; per-message timers are for Standard queues, not FIFO.
+- **Standard fair queues**: use `MessageGroupId` to reduce noisy-neighbor impact between tenants; this does not make a Standard queue FIFO.
 
 ### SQS + Lambda event source mapping
 
@@ -62,7 +65,7 @@ SQS Queue
 ```
 
 Best practices:
-- Set visibility timeout **greater than Lambda function timeout**.
+- For Lambda, AWS recommends visibility timeout **at least six times the function timeout**, plus the maximum batching window where configured.
 - Use **partial batch responses** to retry only failed messages.
 - Configure a source-queue redrive policy and a DLQ. Lambda asynchronous-invocation DLQs are separate and do not replace an SQS redrive policy for an event source mapping.
 
@@ -92,8 +95,12 @@ SNS Topic
 
 | Type | Ordering | Deduplication | Throughput | Subscribers |
 |---|---|---|---|---|
-| **Standard** | Best-effort | At-least-once | Very high | All protocols |
-| **FIFO** | Strict per group | Deduplicated send semantics; idempotent processing still required | Quota/configuration dependent | SQS FIFO only |
+| **Standard** | Best-effort | At-least-once | Very high | Supported SQS, Lambda, HTTP/S, email/SMS/mobile-push, Firehose subscriptions |
+| **FIFO** | Per message group | Time-windowed send deduplication; consumers still need idempotency | Quota/configuration dependent | SQS FIFO or Standard; Standard destinations lose FIFO/deduplication guarantees |
+
+- SNS FIFO does not directly deliver to Lambda, HTTP/S, email, SMS, or mobile push. For Lambda, subscribe an SQS queue and use its event source mapping.
+- FIFO topic archive/replay is optional, with retention from **1 to 365 days**. SNS Standard does not offer the same topic archive.
+- Filtering can intentionally exclude messages; FIFO transport guarantees do not mean every published message reaches every subscription.
 
 ### Filter policies
 
@@ -110,17 +117,17 @@ Subscriptions can define JSON filter policies so subscribers only receive matchi
 
 | Protocol | Retry Behavior |
 |---|---|
-| Lambda / SQS | Managed by target service |
-| HTTP/S | Exponential backoff up to ~23 days |
-| Email / SMS | No retry |
+| Lambda / SQS | SNS-managed delivery policy: 100,015 attempts over about 23 days |
+| HTTP/S | Configurable SNS delivery policy; total retry time cannot exceed 3,600 seconds |
+| Email / SMS / mobile push | SNS-defined policy: 50 attempts over about 6 hours; downstream delivery is a separate concern |
 
-Always back critical HTTP subscribers with SQS + DLQ.
+Attach a subscription DLQ for exhausted delivery failures. For fragile critical HTTP targets, use **SNS -> SQS -> worker -> HTTP**, with a source-queue DLQ and idempotent HTTP calls.
 
 ---
 
 ## 4. Amazon EventBridge
 
-### Core model
+### Classic event bus model
 
 ```text
 Event source
@@ -138,7 +145,7 @@ EventBridge Event Bus
    └── Event delivered to targets
 ```
 
-### Key features
+### Classic bus features
 
 - **Event pattern matching**: any field in the JSON event.
 - **Input transformation**: reshape payload per target.
@@ -147,14 +154,33 @@ EventBridge Event Bus
 - **EventBridge Scheduler**: schedule one-time or recurring events.
 - **Pipes**: point-to-point integration with filtering, enrichment, and transformation.
 
-### EventBridge vs SNS vs SQS
+### Classic vs. newer Custom Event Bus
 
-| Dimension | SQS | SNS | EventBridge |
+| Dimension | Default / partner / Custom Event Bus - Classic | Newer Custom Event Bus |
+|---|---|---|
+| Routing ownership | Bus owner creates rules and targets | Consumers create subscribers; each has one target and its own filter/transformer |
+| Retention/replay | Configure an archive for replay | Bus retention from 1-365 days, subscriber starting position, pause/resume with backlog |
+| Ordering | No ordering guarantee | `UNORDERED` or `FIFO` subscriber; FIFO order is per publishing account/event group |
+| Send deduplication | No equivalent built-in publish deduplication | Stable deduplication ID or content-based deduplication; 5-minute window |
+| Payload | `PutEvents` JSON envelope | `PutEvents` plus `PutRawEvents` for supported non-JSON formats |
+| Default delivery retries | Up to 24 hours / 185 attempts | 300 seconds / 5 retry attempts; explicitly configure longer recovery when needed |
+| Invocation shape | Normally one event per rule-target invocation | Subscriber batching can deliver an array; validate consumer contract |
+| Starting choice | Existing rule-based integrations and required compatibility | Evaluate for new applications needing consumer-owned subscriptions and retained replay |
+
+- Check bus generation, regional availability, API client/endpoint, source integration, target support, and quotas. Existing Classic resources do not silently become newer Custom buses.
+- A newer Custom FIFO subscriber can block **all its event groups** while retrying a failed target batch. It is not the same failure-isolation model as independent SQS FIFO message groups.
+- For ordered Lambda processing from a newer Custom FIFO subscriber, use the supported request-response invocation path; asynchronous invocation preserves only hand-off order.
+- Publish deduplication and ordered hand-off do not atomically commit an external database/payment effect. Keep consumers idempotent.
+- Global endpoints are an additional supported regional-routing feature, not complete application/data DR; validate the bus type, replication behavior, and downstream recovery.
+
+### Classic EventBridge vs SNS vs SQS
+
+| Dimension | SQS | SNS | EventBridge Classic |
 |---|---|---|---|
 | Model | Queue (pull) | Pub/sub (push) | Event bus (push with rules) |
 | Ordering | FIFO only | FIFO topic only | No ordering guarantee |
 | Filtering | None (consumer filters) | Attribute/policy filters | Rich JSON pattern matching |
-| Replay | No | No | Yes (with archive) |
+| Replay | No replay after deletion; DLQ redrive handles retained failures | FIFO archive/replay when enabled | Yes (with archive) |
 | Schema registry | No | No | Yes (discovery/versioning; validation strategy is application-specific) |
 | SaaS integrations | No | No | Native |
 | Targets | Consumer apps | Many protocols | AWS services + HTTP destinations |
@@ -184,60 +210,103 @@ Kinesis Stream
 - **Partition key**: determines which shard receives the record.
 - **Sequence number**: ordering within a shard.
 - **Retention**: default 24 hours, up to 365 days.
-- **Consumer types**: shared (poll), enhanced fan-out (push to HTTP/2), KCL.
+- **Consumer types**: shared polling or enhanced fan-out over HTTP/2. KCL is a client framework for coordinating shard ownership/checkpoints, not another transport mode.
 
 ### When to use Kinesis
 
 | Use case | Why Kinesis |
 |---|---|
 | Clickstream / logs | High throughput, durable stream |
-| Real-time analytics | Kinesis Data Analytics, Lambda, EMR |
+| Real-time analytics | Managed Service for Apache Flink, Lambda, EMR |
 | Replay | Consumer can restart from any point in retention window |
 | Multi-consumer | Enhanced fan-out gives isolated throughput per consumer |
 
 ### Kinesis Data Streams vs Firehose
 
-| Feature | Kinesis Data Streams | Kinesis Data Firehose |
+| Feature | Kinesis Data Streams | Amazon Data Firehose |
 |---|---|---|
-| Retention | 24h–365h | None (delivery stream) |
-| Replay | Yes | No |
-| Consumers | Custom | Managed delivery to S3/Redshift/Elasticsearch/Splunk |
-| Ordering | Per shard | Per delivery stream (best-effort) |
+| Retention | Default/minimum 24 hours; maximum 365 days | Destination/source-specific delivery buffering and retry, not a replayable consumer log |
+| Replay | Reread retained records | Recover from retained source or durable destination; not by rewinding a Firehose consumer offset |
+| Consumers | Independent consumer applications | Managed delivery to supported S3, Redshift, OpenSearch, Splunk, HTTP, and other destinations |
+| Ordering | Ordered shard log; concurrent/batched producer retries can change application order | Do not rely on strict delivery ordering |
+
+### Capacity modes and newer delivery options
+
+- **Provisioned:** choose shard count and manage resharding. **On-demand:** AWS manages capacity; current options include Standard and Advantage. Check mode-specific pricing, warm throughput, regional limits, and consumer quotas.
+- Records default to **1 MiB** maximum; a stream can be configured for intermittent records up to **10 MiB**. Sustained per-shard write/read throughput does not increase; validate every downstream integration's payload limit.
+- Traditional stream consumers checkpoint per shard. **Kinesis queues**, on supported On-demand streams, add per-record visibility, acknowledgement, competing consumers, and dead-letter handling without deleting records from the stream.
+- Kinesis queue consumers do not preserve stream order; acknowledgement affects that queue's delivery state only. Unacknowledged records still expire with stream retention.
+- On-demand streaming-table/S3 delivery features have their own format/destination constraints. Compare them with Firehose rather than assuming every storage-delivery path needs a separate consumer.
+
+### Worked sizing example
+
+- For **25 MB/s** and **20,000 records/s**, provisioned write capacity needs at least `max(ceil(25/1), ceil(20000/1000)) = 25 shards` before headroom.
+- This assumes balanced keys. One hot partition key can throttle even when aggregate capacity is sufficient.
+- Shared reads provide 2 MB/s per shard across consumers; enhanced fan-out isolates read capacity per registered consumer. Also size consumer CPU, downstream writes, and recovery headroom.
 
 ---
 
 ## 6. Amazon MSK (Managed Streaming for Apache Kafka)
 
-MSK is managed Apache Kafka. It provides the full Kafka API, including topics, partitions, consumer groups, log retention, and Kafka Connect/KSQL.
+MSK runs **Apache Kafka brokers**, with topics, partitions, replicated logs, consumer groups, and Kafka client APIs. Managed brokers do not mean every Kafka ecosystem tool is hosted automatically.
 
-### When to choose MSK over Kinesis
+### MSK operating-model decision
 
-| Requirement | MSK | Kinesis |
+| Offering | AWS manages | Customer still manages | Choose when |
+|---|---|---|---|
+| MSK Provisioned: Standard brokers | Broker infrastructure and supported service maintenance | Broker capacity, storage settings, supported Kafka configuration, topics/partitions, clients | Kafka control/configuration and predictable capacity matter |
+| MSK Provisioned: Express brokers | Broker infrastructure plus managed storage and more opinionated configuration | Broker sizing/scaling, topics/partitions, client behavior | Lower storage/configuration overhead fits the supported Kafka workload |
+| MSK Serverless | Broker capacity and storage scaling | Topics/partitions, clients, access, retention, quotas | Variable Kafka workloads fit Serverless configuration/authentication/throughput constraints |
+| MSK Connect | Managed Kafka Connect workers | Connector/plugin compatibility, secrets, tasks, source/sink behavior | Move data between Kafka and supported systems without operating Connect workers |
+| MSK Replicator | Managed replication for supported clusters | Replication scope, access, failover/failback, lag and conflict handling | Supported cross-cluster/region replication is needed |
+
+- Standard and Express are **Provisioned broker types**, not separate streaming protocols. Changing between them requires a new cluster and migration, not an in-place broker-type flip.
+- Kafka Streams runs in the consumer application. ksqlDB, Schema Registry, and other ecosystem products are separate components with their own deployment/licensing; MSK does not bundle them merely because Kafka is supported.
+- MSK Connect and Replicator have their own cluster/type/Region support matrices. Do not assume every combination works.
+
+### MSK vs. Kinesis vs. Amazon MQ
+
+| Requirement | Starting choice | Why / trade-off |
 |---|---|---|
-| Existing Kafka clients/tools | Yes (wire compatible) | No |
-| Kafka Streams / ksqlDB / Connect | Yes | No |
-| Per-partition ordering + replay | Yes | Yes |
-| Operational simplicity | Lower (more knobs) | Higher |
-| Scaling model | Add brokers / partitions | Add shards |
-| Multi-AZ / VPC networking | Required | Built-in |
+| Preserve Kafka clients, topic/offset model, and ecosystem | MSK | Actual Kafka brokers; still validate supported versions/configuration |
+| AWS-native retained streaming without broker configuration | Kinesis Data Streams | Shard/mode capacity and AWS APIs; not Kafka protocol compatibility |
+| Existing ActiveMQ/JMS or RabbitMQ broker dependency | Amazon MQ | Broker/protocol compatibility, not a Kafka retained-log replacement |
+| Independent analytics consumers and replay | MSK or Kinesis | Select by ecosystem, capacity, retention, cost, and operating skills |
+| Simple stateless competing workers | SQS; evaluate Kinesis queues when the retained stream is already required | Avoid adopting a Kafka cluster just for basic task buffering |
+| SQL/windowed streaming analytics | Managed Service for Apache Flink reading MSK/Kinesis | Processing engine is separate from the record transport |
 
-MSK Serverless removes broker management but still exposes Kafka APIs.
+### Kafka mechanics and production checks
+
+- A topic contains partitions. A partition leader accepts writes; replicas provide failover. `acks=all`, replication factor, and `min.insync.replicas` jointly affect durability/availability.
+- Records remain according to retention/compaction, not because every consumer finished. A slow consumer can lose replay access when records expire.
+- In a traditional consumer group, one member owns a partition at a time. Additional members beyond partition count do not add parallelism; rebalances can interrupt processing.
+- Commit offsets **after** the intended effect. A crash between effect and commit can redeliver records; committing first can lose work.
+- Producer idempotence/transactions reduce duplicate Kafka writes. Kafka transactional consume-process-produce can atomically coordinate Kafka output and offsets; it does not include an external payment API or arbitrary database transaction.
+- Compaction retains the latest value per key eventually; it is not an immutable audit history or immediate deletion guarantee.
+- Monitor consumer lag, under-replicated partitions, broker CPU/network/storage, throttling, failed authentication, and connector errors.
+- Replication is asynchronous unless the specific design proves otherwise. Test offset recovery, producer fencing, replay, duplicate handling, and regional failback; a replica cluster alone is not complete DR.
 
 ---
 
 ## 7. Service Comparison Matrix
 
-| Feature | SQS | SNS | EventBridge | Kinesis | MSK |
+| Feature | SQS | SNS | EventBridge Classic | Kinesis Data Streams | MSK |
 |---|---|---|---|---|---|
 | Model | Queue | Pub/sub | Event bus | Stream | Stream/log |
 | Delivery | Pull | Push | Push | Pull | Pull |
 | Ordering | FIFO only | FIFO topic only | No | Per shard | Per partition |
-| Replay | No | No | Archive replay | Yes | Yes |
-| Retention | 14 days | None | Archive only | 1h–365d | Configurable |
+| Replay | No after deletion | FIFO archive when enabled | Archive replay | Yes | Yes |
+| Retention | 4 days default; 14 days maximum | Standard: delivery retry only; FIFO archive: 1-365 days | Archive when configured | 24 hours-365 days | Configurable retention/compaction |
 | Fan-out | 1:1 | 1:many | 1:many filtered | 1:many consumers | 1:many consumer groups |
-| Max payload | 1 MiB | 256 KiB | 256 KiB | 1 MiB per record | Kafka/configuration dependent |
-| Throughput | Very high | Very high | High | Shard-limited | Broker-limited |
+| Max payload | 1 MiB | 256 KiB | `PutEvents` request: 1 MiB across up to 10 entries | 1 MiB default; configurable up to 10 MiB | Kafka/configuration dependent |
+| Throughput | Queue/type/Region dependent | Topic/type/Region dependent | Regional quotas | Shard/capacity-mode dependent | Broker/Serverless quota dependent |
 | Best for | Buffering | Notifications | Routing | Real-time streams | Kafka ecosystem |
+
+### Amazon MQ decision
+
+| Choose Amazon MQ when | Prefer an AWS-native service when | Trade-off |
+|---|---|---|
+| An application depends on ActiveMQ or RabbitMQ protocols/APIs and migration compatibility matters | You can design around SQS, SNS, EventBridge, or Kinesis based on the queue, routing, or streaming need | MQ preserves broker compatibility but retains broker-specific capacity and operational constraints |
 
 ---
 
@@ -329,12 +398,18 @@ Every message-based system must handle duplicates. Common patterns:
 Consumer receives message with idempotencyKey
    │
    ▼
-Conditional write to DynamoDB idempotency table
+Look up the stable idempotency key
    │
-   ├── Key exists -> return stored result, do not reprocess
-   └── Key new -> process, store result, commit
+   ├── Completed -> return stored result / safely acknowledge
+   ├── In progress -> retry or reconcile; do not treat as completed
+   └── New -> atomically commit local business effect + dedup record
+                -> acknowledge only after commit
 ```
 
+- If the business data is in DynamoDB, use a supported transaction for the effect and deduplication item. If it is in another database, keep those local changes in that database's transaction.
+- A DynamoDB reservation written before an external effect is not an atomic transaction. Recover stale in-progress work using a stable provider idempotency key and reconciliation.
+- Retain deduplication state long enough for retries, retention, DLQ redrive, and replay. A replay policy may intentionally require a new processing version/key.
+- Use a **transactional outbox** to commit business data and its outbound event together locally; the publisher can retry, so downstream consumers still deduplicate.
 ### SQS FIFO deduplication
 
 - Provide `MessageDeduplicationId` (or enable content-based deduplication).
@@ -342,8 +417,8 @@ Conditional write to DynamoDB idempotency table
 
 ### SNS FIFO deduplication
 
-- Requires `MessageDeduplicationId` per message.
-- Must fan out to SQS FIFO queues.
+- Supply `MessageDeduplicationId` or enable content-based deduplication; understand topic/message-group deduplication scope.
+- Use SQS FIFO destinations for per-group FIFO semantics; Standard destinations are supported but remain best-effort/at-least-once.
 
 ---
 
@@ -408,20 +483,21 @@ SQS Queue
 
 ### SNS
 - **SNS Standard does not guarantee order or exactly-once**; use FIFO for ordering.
-- **HTTP/S subscriptions do not buffer**; always place SQS between SNS and fragile HTTP endpoints.
+- **HTTP/S subscriptions are not durable work queues**; for fragile critical endpoints, use SNS -> SQS -> worker -> HTTP and subscription/source-queue DLQs.
 - **SMS delivery depends on carrier**; not guaranteed.
 - **SNS message size limit is 256 KB**.
 
 ### EventBridge
-- **EventBridge has no ordering guarantee**.
-- **Targets per rule limit** (default 5, can be increased).
+- **Classic buses have no ordering guarantee**; newer Custom buses have a separately configured FIFO subscriber mode.
+- **Classic targets per rule:** 5, not adjustable. Use additional rules or a supported different routing design.
 - **EventBridge API destinations** can be throttled by downstream; use SQS buffering if needed.
-- **Archive replay** delivers events as new events; consumers must be idempotent.
+- **Archive replay** redelivers stored events; use idempotency and an explicit processing version when intentional reprocessing is required.
+- A newer Custom subscriber's default retry window is 5 minutes, not Classic's 24 hours; retained replay and retry exhaustion are different mechanisms.
 
 ### Kinesis
 - **Resharding splits or merges shards; data is not redistributed** immediately.
 - **Hot shards** happen with bad partition keys; use high-cardinality keys.
-- **Enhanced fan-out costs per consumer-shard-hour**.
+- **Enhanced fan-out pricing is capacity-mode dependent**; include consumer/read costs rather than assuming all fan-out is free or identically billed.
 - **Kinesis consumers must checkpoint** to avoid reprocessing.
 
 ### MSK
@@ -465,8 +541,10 @@ SQS Queue
 |---|---|---|
 | SQS Standard | At-least-once | FIFO |
 | SNS Standard | At-least-once | FIFO topic |
-| EventBridge | At-least-once | None |
-| Kinesis | At-least-once | Per shard |
+| EventBridge Classic | At-least-once target delivery within policy | None |
+| EventBridge newer Custom | Retained subscriber delivery with configured retries/deduplication | FIFO subscriber per account/event group |
+| Kinesis traditional consumers | Replay/checkpoint-based; processing can repeat | Per shard; application producer/consumer sequencing matters |
+| Kinesis queues | At-least-once per-record delivery | No stream-order guarantee |
 | MSK | At-least-once (configurable) | Per partition |
 
 ### Saga pattern choices
@@ -478,6 +556,23 @@ SQS Queue
 | Long-running human approval steps | Orchestration |
 | High throughput, many simple steps | Choreography + idempotency |
 
+### Payload, retention, and retry defaults
+
+| Item | Verified limit / default |
+|---|---|
+| SQS message | 1 MiB; retention 4 days default, 14 days maximum |
+| SQS visibility / delay | Visibility 30 seconds default, up to 12 hours; delay up to 15 minutes |
+| SQS/SNS FIFO send deduplication | 5-minute window; not exactly-once business effects |
+| SNS message / FIFO archive | 256 KiB; optional FIFO archive retention 1-365 days |
+| SNS HTTP/S retry policy | Total retry time up to 3,600 seconds |
+| Classic EventBridge `PutEvents` | Up to 10 entries sharing a 1 MiB request limit |
+| Newer Custom EventBridge publish | Up to 100 entries sharing a 1 MiB request limit |
+| Classic / newer Custom default target retries | Classic: up to 24 hours/185 attempts; newer Custom: 300 seconds/5 retry attempts |
+| Kinesis record | 1 MiB default; configurable up to 10 MiB for intermittent large records |
+| Kinesis retained log | 24 hours default/minimum; up to 365 days |
+| Provisioned Kinesis shard | Write 1 MB/s or 1,000 records/s; shared read 2 MB/s |
+| Step Functions | 256 KiB payload; Standard up to 1 year, Express up to 5 minutes |
+
 ---
 
 ## 15. Step Functions Deep Dive
@@ -486,8 +581,13 @@ Step Functions orchestrates workflows as state machines. Two workflow types:
 
 | Type | Max Duration | Use Case | Cost |
 |---|---|---|---|
-| **Standard** | Up to 1 year | Long-running, durable execution; make external side effects idempotent when retries are configured | Per state transition |
-| **Express** | Up to 5 minutes | High-volume, short-lived, at-least-once | Per number of requests + duration |
+| **Standard** | Up to 1 year | Durable, auditable workflows; exactly-once workflow execution unless configured retries rerun work | Per state transition |
+| **Asynchronous Express** | Up to 5 minutes | High-volume, short-lived; at-least-once workflow execution | Requests + duration/memory |
+| **Synchronous Express** | Up to 5 minutes | Caller waits for result; at-most-once workflow execution per invocation | Requests + duration/memory |
+
+- Workflow execution guarantees are not end-to-end business-effect guarantees. Client retries can start another execution; ambiguous remote outcomes still require idempotency/reconciliation.
+- Express does not support `.sync` job-run or `.waitForTaskToken` callback integration patterns. A **Synchronous Express invocation** is not the same thing as a `.sync` service integration.
+- Standard retains API execution history after completion; Express relies on configured CloudWatch logging. Select retention and protect sensitive payloads.
 
 ### State types
 
@@ -513,9 +613,9 @@ Task
           └── Compensation logic
 ```
 
-- Built-in retries for Lambda/ service integration failures.
+- Configure `Retry` for retryable failures and `Catch` for handled failures; error handling is not automatically a business compensation.
 - `Catch` can route to a cleanup/compensation state.
-- State machine payload limit: 256 KB; pass references to S3 for larger data.
+- State machine payload limit: 256 KiB; pass references to S3 for larger data.
 
 ---
 
@@ -546,20 +646,20 @@ Task
 - Default: 30 seconds.
 - Range: 0 seconds to 12 hours.
 - For long-running tasks, call `ChangeMessageVisibility` to extend.
-- In Lambda event source mapping, set queue visibility timeout **greater than function timeout**.
+- With Lambda, use AWS's recommended visibility timeout of at least **6 x function timeout + maximum batching window**, and monitor duplicate/redrive behavior.
 
 ### Delay queues and message timers
 
 - **Queue-level delay**: applies to all messages (up to 15 minutes).
-- **Per-message delay**: `DelaySeconds` on `SendMessage` (up to 15 minutes).
-- Useful for scheduled tasks, retry backoff, rate limiting.
+- **Per-message delay**: `DelaySeconds` on Standard `SendMessage` (up to 15 minutes); not supported on FIFO messages.
+- For longer one-time delays or calendar scheduling, use EventBridge Scheduler rather than holding work in a Lambda invocation.
 
 ### DLQ / dead-letter queue and redrive
 
 ```text
 SQS Queue
    │
-   └── Message fails MaxReceiveCount times
+   └── Message is received repeatedly without successful deletion
           │
           ▼
    DLQ (same queue type: Standard->Standard, FIFO->FIFO)
@@ -570,6 +670,18 @@ SQS Queue
           ▼
    Fix consumer -> redrive messages back to source queue
 ```
+
+- Redrive (console, CLI, or a custom Lambda) only after the underlying consumer bug is fixed; otherwise messages loop back to the DLQ.
+- `maxReceiveCount` counts receives, not a precisely measured number of application failures.
+- A FIFO DLQ can break business ordering when a later message proceeds before the failed one is repaired. Redrive retains group identity but can interleave old and new messages; reconcile sequence/version explicitly.
+- For large DLQs, redrive in batches and watch source-queue depth/age metrics rather than redriving everything at once.
+
+### Extended payloads (large messages)
+
+SQS messages are limited to 1 MiB. For larger payloads:
+- Store the actual payload in S3; send an SQS message containing a pointer (bucket/key).
+- The consumer reads the pointer, fetches from S3, processes, and deletes both the S3 object and the SQS message.
+- This adds S3 latency/cost and requires aligning the S3 object's lifecycle with the message's processing; use it only when the payload genuinely exceeds the SQS limit, not as a default pattern.
 
 ### SQS resource policies
 
@@ -590,10 +702,13 @@ Like S3, SQS queues can have resource policies for cross-account producers/consu
 |---|---|
 | `ApproximateNumberOfMessagesVisible` | Backlog waiting to be processed |
 | `ApproximateNumberOfMessagesNotVisible` | Messages currently in flight |
+| `ApproximateNumberOfMessagesDelayed` | Messages delayed by a timer or queue-level delay |
 | `NumberOfMessagesReceived` | Consumer poll rate |
 | `NumberOfMessagesDeleted` | Successful processing rate |
-| `ApproximateAgeOfOldestMessage` | Oldest unprocessed message age |
+| `ApproximateAgeOfOldestMessage` | Oldest unprocessed message age; a strong SLO signal |
 | `SentMessageSize` | Average message size |
+
+Set alarms on `ApproximateAgeOfOldestMessage` and DLQ depth.
 
 ---
 
@@ -619,8 +734,15 @@ Target (SQS, Lambda, Step Functions, API destination, etc.)
 ### EventBridge Scheduler
 
 - Schedule one-time or recurring events.
-- Replaces CloudWatch Events scheduled rules.
+- Prefer it for new scheduling; existing EventBridge/CloudWatch Events scheduled rules remain a separate supported mechanism.
 - Supports time zones, flexible windows, and target retries.
+- Configure retry age/count and an SQS DLQ; target throttling and retry can cause duplicate work.
+
+### Pipes concurrency and backpressure
+
+- Pipes have configurable batch size and concurrency limits per source.
+- Downstream throttling can cause Pipe failures; place an SQS buffer after the Pipe if the target is fragile.
+- Use enrichment only when needed; each enrichment call adds latency and cost to every event.
 
 ---
 
@@ -683,7 +805,7 @@ Need to move data between components?
    ├── High-throughput replayable stream
    │      └── Kinesis Data Streams or MSK
    │           ├── Many independent consumers -> Kinesis enhanced fan-out / MSK consumer groups
-   │           └── Analytics -> Kinesis Data Analytics / Flink
+   │           └── Analytics -> Managed Service for Apache Flink
    │
    └── Long-running multi-step business process
           └── Step Functions
@@ -703,41 +825,7 @@ Need to move data between components?
 
 ---
 
-## 21. SQS Extended Payloads
-
-SQS messages support up to 1 MiB. For larger payloads, use the SQS Extended Client pattern:
-
-- Store the actual payload in S3.
-- Send an SQS message containing a pointer (S3 bucket/key).
-- Consumer reads the pointer, fetches from S3, processes, and deletes both.
-
-Trade-offs:
-- Adds S3 latency and cost.
-- Requires lifecycle/retention alignment between SQS message and S3 object.
-- Use it only when payload exceeds the SQS message limit; otherwise prefer a compact event contract or message attributes.
-
----
-
-## 22. SQS Redrive to Source Queue
-
-After fixing a consumer bug, move messages from the DLQ back to the source queue safely:
-
-- Use SQS redrive from the console, CLI, or a Lambda.
-- Maintain FIFO ordering by using the same `MessageGroupId`.
-- Process redriven messages with extra monitoring; ensure the fix resolved the failure cause.
-- For high-volume DLQs, redrive in batches and watch queue depth/age metrics.
-
----
-
-## 23. EventBridge Pipes Concurrency and Backpressure
-
-- Pipes have configurable batch size and concurrency limits.
-- Downstream throttling can cause Pipe failures; place an SQS buffer after the Pipe if the target is fragile.
-- Use enrichment only when needed; each enrichment adds latency and cost.
-
----
-
-## 24. SQS Production Patterns and Edge Cases
+## 21. SQS Production Patterns and Edge Cases
 
 ### Message attributes
 
@@ -762,36 +850,14 @@ SQS messages can carry metadata separate from the body. Use `MessageAttributes` 
 - **SSE-KMS**: use customer-managed keys for compliance; watch KMS API quotas at very high throughput.
 - In transit: always use HTTPS endpoints.
 
-### SQS vs SNS vs Kafka
-
-| Feature | SQS | SNS | Kafka |
-|---|---|---|---|
-| Messaging pattern | Point-to-point queue | Pub/sub fan-out | Distributed log stream |
-| Message retention | 14 days | None (unless SQS subscriber) | Configurable, replayable |
-| Replay | No | No | Yes |
-| Ordering | FIFO only | FIFO topic only | Per partition |
-| Scaling | Automatic | Automatic | Manual / auto with MSK |
-| Consumer model | Pull | Push | Pull |
-
-### Common SQS use cases
-
-| Use case | Why SQS |
-|---|---|
-| Decoupling microservices | Durable buffer isolates failures |
-| Retry + DLQ resilience | Failed messages captured for inspection |
-| Ordered processing | SQS FIFO with `MessageGroupId` |
-| Workflow/task queues | Reliable hand-off between steps |
-| High-throughput pipelines | Standard queue scales horizontally |
-| Long-term storage / replay | Not a fit — use Kinesis/MSK |
-
 ### SQS best-practices checklist
 
 | Practice | Why |
 |---|---|
 | Use long polling (`WaitTimeSeconds > 0`) | Reduces empty responses and API cost |
-| Attach a DLQ | Prevents message loss on persistent failures |
+| Attach a DLQ | Isolates persistent failures for repair before retained messages expire |
 | Batch up to 10 messages | Saves API calls and cost |
-| Set visibility timeout > processing time | Prevents duplicate processing |
+| Size/renew visibility timeout | Reduces concurrent redelivery; does not guarantee exactly-once effects |
 | Enable encryption (SSE-SQS/SSE-KMS) | Security / compliance |
 | CloudWatch alarms on backlog/DLQ | Drives auto-scaling and incident response |
 
@@ -831,23 +897,6 @@ Key details:
 | Infrastructure mgmt | None | OS, patches, app deployment |
 | Throughput control | Batch size + max concurrency | Worker count + polling loop |
 
-### SNS + SQS hybrid fan-out + queue pattern
-
-A very common microservices pattern: SNS fans out to multiple SQS queues, each consumed by a different service.
-
-```text
-Producer Service
-   │
-   ▼
-SNS Topic
-   │
-   ├──► SQS Queue A ──► Worker A
-   ├──► SQS Queue B ──► Worker B
-   └──► Lambda Function C
-```
-
-Use this when one event must reach multiple independent consumers reliably.
-
 ### FIFO + Lambda edge cases
 
 - Ordering is **per `MessageGroupId`**; a single group is processed sequentially.
@@ -880,43 +929,6 @@ SQS-GenerateInvoice
 
 Each queue gets its own visibility timeout, DLQ, and scaling policy.
 
-### Redrive policy
-
-Attach a DLQ with `RedrivePolicy` on the source queue:
-
-```json
-{
-  "deadLetterTargetArn": "arn:aws:sqs:<region>:<account-id>:MyDLQ",
-  "maxReceiveCount": "5"
-}
-```
-
-`maxReceiveCount` is the number of receives before a message is moved to the DLQ. The DLQ must be the **same queue type** as the source queue (Standard↔Standard, FIFO↔FIFO).
-
-### Time-based message handling
-
-| Mechanism | Scope | Use case |
-|---|---|---|
-| Queue-level `DelaySeconds` | All messages in queue | Delay every message by fixed time |
-| Per-message `DelaySeconds` | Single message | Schedule one message to appear later |
-| `ChangeMessageVisibility` | In-flight message | Extend processing time for long jobs |
-
-Maximum delay/visibility change is **15 minutes**.
-
-### SQS CloudWatch metrics deep dive
-
-| Metric | Purpose |
-|---|---|
-| `ApproximateNumberOfMessagesVisible` | Backlog waiting to be processed |
-| `ApproximateNumberOfMessagesNotVisible` | Messages currently in flight |
-| `ApproximateNumberOfMessagesDelayed` | Messages delayed by timer or queue delay |
-| `ApproximateAgeOfOldestMessage` | Oldest unprocessed message; best SLO signal |
-| `NumberOfMessagesReceived` | Consumer poll rate; spikes may indicate retries |
-| `NumberOfMessagesDeleted` | Successful processing rate |
-| `SentMessageSize` | Average message size |
-
-Set alarms on `ApproximateAgeOfOldestMessage` and DLQ depth.
-
 ### SQS IAM least-privilege example
 
 Producer:
@@ -944,3 +956,94 @@ Consumer (Lambda or EC2):
 ```
 
 For cross-account access, use an SQS resource policy on the queue.
+
+---
+
+## 22. Integration Offerings Beyond the Core Brokers
+
+| Offering | Role | Choose it when / boundary |
+|---|---|---|
+| Amazon Data Firehose | Buffered delivery to supported storage/analytics destinations | You want delivery, transformation, and format/partition options without writing a consumer; not an independent replay log |
+| Amazon Managed Service for Apache Flink | Managed stateful stream processing | Windows, joins, event-time/watermarks, and recoverable state over MSK/Kinesis; processing is separate from transport |
+| Amazon MWAA / MWAA Serverless | Managed Apache Airflow data orchestration | DAG dependencies, scheduling, backfills, and data-job operators; not a low-latency command broker |
+| AWS Step Functions | Graph/state-machine application orchestration | Explicit multi-service control flow, supported integrations, callbacks, and compensation |
+| Lambda durable functions | Code-first durable execution in Lambda | Checkpointed steps/waits integrated with Lambda application code |
+| Amazon SWF | Managed workflow state/task coordination | Existing SWF integrations or a specific worker/decider model; customer code owns coordination logic |
+| Amazon AppFlow | Managed SaaS-to-AWS data flows | Supported connector-based scheduled/on-demand/event-triggered movement; not arbitrary API orchestration |
+| AWS Glue jobs/workflows/triggers | ETL execution and dependency orchestration | Data preparation and coordinated Glue jobs/crawlers; not a business-message transport |
+| AWS DMS | Database migration and supported CDC | Replicate database changes to supported targets; not a general event router |
+| DynamoDB Streams | Table-change stream | React to item changes with supported consumers; 24-hour retention, not a general-purpose event archive |
+| AWS AppSync GraphQL | GraphQL API, resolvers, and subscriptions | GraphQL application data and subscription updates; not a durable backend work queue |
+| AWS AppSync Events | Managed WebSocket pub/sub channels | Broadcast application events to connected clients without a GraphQL schema; design reconnect/catch-up separately |
+| Amazon API Gateway | REST/HTTP/WebSocket API front door | Authentication, throttling, and API integration; synchronous/WebSocket delivery is not durable queue processing |
+| AWS IoT Core | Device MQTT connectivity and rules-based integration | Device identities, topic permissions, QoS 0/1, and routing to supported services; not Kafka |
+| AWS B2B Data Interchange | EDI transformation/integration | Supported trading-partner EDI documents and mappings; combine with workflow and file transport |
+| AWS Transfer Family | Managed file/AS2 transport | SFTP/FTPS/FTP/AS2 exchanges with supported storage; not a message broker |
+| Amazon SES / AWS End User Messaging | Email and customer communications | Transactional email, SMS/voice/mobile/other supported channels; provider/carrier delivery differs from business processing |
+
+- **EventBridge API destinations/connections:** invoke supported authenticated HTTP APIs. Use AppFlow for supported SaaS **data movement**, not merely because an endpoint is SaaS.
+- **MSK Connect** moves Kafka records; **MSK Replicator** replicates supported Kafka clusters; **Firehose** delivers records to destinations; **Flink** computes over streams. They are different layers, not interchangeable Kafka offerings.
+- Glue Schema Registry is a serialization/schema-governance component for supported streaming clients. It is not a broker and is different from EventBridge schema discovery.
+- Distinguish first-party AWS services from partner-managed Kafka/Flink/SaaS subscriptions. Marketplace billing does not make a partner product AWS-operated or automatically GovCloud-authorized.
+
+### Amazon MQ: ActiveMQ vs. RabbitMQ
+
+| Need | Starting choice | Trade-off |
+|---|---|---|
+| Existing JMS/ActiveMQ integration or supported OpenWire/STOMP/MQTT/AMQP behavior | MQ for ActiveMQ | Validate supported engine/plugins/protocol semantics; choose appropriate single or active/standby deployment |
+| Existing RabbitMQ AMQP 0-9-1 exchanges/routing/queues | MQ for RabbitMQ | Validate supported queue type, engine, single/cluster deployment, and replication behavior |
+| New serverless worker buffer | SQS | Less broker operation; AWS queue API instead of a drop-in broker protocol |
+| Retained Kafka topic/offset ecosystem | MSK | Kafka log semantics, not MQ queue semantics |
+
+- Size connections, producers/consumers, storage, queue depth, and broker memory. A managed broker can still be overloaded.
+- Broker HA requires the supported HA deployment; a single broker is not made multi-AZ by its managed-service label.
+- Define acknowledgement, retry, poison-message, and failover behavior with the selected engine. RabbitMQ AMQP 0-9-1 and ActiveMQ's supported AMQP behavior are not identical protocols.
+
+## 23. Workflow, SaaS, and Data-Pipeline Decision Matrix
+
+| Requirement | Starting choice | Why / limitation |
+|---|---|---|
+| Visible multi-service business workflow | Step Functions Standard | Durable history, supported callbacks/job waits, explicit compensations |
+| Short high-volume asynchronous processing | Step Functions Asynchronous Express | At-least-once execution; use idempotent tasks and configured logging |
+| Short API orchestration returning the result | Step Functions Synchronous Express | At-most-once per invocation; caller retry/timeout still needs reconciliation |
+| Durable workflow tightly coupled to Lambda code | Lambda durable functions | Code-first checkpoint/replay, steps and suspended waits; not a single year-long Lambda invocation |
+| Existing Python Airflow DAGs, full UI/custom operators | Provisioned Amazon MWAA | Managed always-on environment; verify Airflow/version and dependency compatibility |
+| Intermittent supported Airflow workflows without an always-on environment | Amazon MWAA Serverless | Per-run resources; YAML/DAG-factory definition and supported UI/operator model differ from provisioned MWAA |
+| ETL jobs/crawlers and their dependencies | AWS Glue workflows | Data-oriented orchestration, not a transactional saga engine |
+| Supported SaaS record movement | Amazon AppFlow | Connector mapping/filtering/validation and flow triggers |
+| One source -> filter/enrich -> one target | EventBridge Pipes | Avoid custom polling code; check source acknowledgement/retry and target support |
+| Calendar or long one-time scheduling | EventBridge Scheduler | Time zones, flexible windows, retries, and DLQ |
+| Existing custom worker/decider workflow | Amazon SWF | Managed state/task coordination; compare ongoing coordination effort with newer workflow options |
+| EDI business exchange | B2B Data Interchange + supported file/AS2 transport + workflow | Transformation, transport, and business acknowledgement are separate responsibilities |
+
+### Durable workflow mechanics
+
+- Lambda durable functions checkpoint completed operations and replay code after interruption, skipping completed steps. Keep uncheckpointed replay paths deterministic and wrap external work in durable steps.
+- Durable execution can span up to one year, while individual Lambda invocations remain bounded. Waits suspend execution instead of holding compute idle.
+- Write retry policies, business compensations, and timeout/reconciliation rules explicitly. Durable progress tracking is not an automatic rollback of remote side effects.
+- Airflow schedules dependency graphs and supports reruns/backfills. It does not make a batch job's database writes atomic or exactly-once.
+- AppFlow/connector credentials, API quotas, incremental-watermark behavior, schema drift, and partial failures need monitoring; a successful flow start is not proof every destination record is correct.
+
+### Lifecycle corrections
+
+- **Amazon Data Firehose** is the current name, not "Kinesis Data Firehose."
+- **Amazon Managed Service for Apache Flink** is the current managed Flink service. The separate **Kinesis Data Analytics for SQL** offering was discontinued on January 27, 2026; do not select it for a new system.
+- AWS IoT Analytics and IoT Events reached end of support in December 2025 and May 2026 respectively. Use current supported ingestion/processing services instead.
+- Amazon Pinpoint reached end of support on October 30, 2026; use the appropriate current SES/End User Messaging capabilities rather than a new Pinpoint design.
+
+## 24. Production Scenarios and Interview Answers
+
+- **Q: We already use Kafka and need a managed AWS option. Which service?** **A:** Start with MSK. Compare Standard, Express, and Serverless against required Kafka configuration, throughput, authentication, cost, and team skills; add Connect/Replicator only for their specific jobs.
+- **Q: We need to archive every record in S3, but nobody needs a custom live consumer.** **A:** Evaluate Firehose or a supported native Kinesis delivery path. Do not operate Kafka/Flink solely to buffer and deliver files.
+- **Q: A telemetry stream needs five-minute windows and joins. Is Firehose enough?** **A:** No. Use a stream processor such as Managed Service for Apache Flink; transport through Kinesis/MSK and deliver the output to the required sink.
+- **Q: Twelve Kafka partitions have twenty-four consumers in one traditional group. Do all consumers work?** **A:** No. At most twelve members actively own partitions. More workers need more partitions or another appropriate processing model; another group independently reads the stream.
+- **Q: Kafka says exactly-once. Can we stop protecting payment calls?** **A:** No. Kafka transactions cover Kafka records/offsets, not a payment provider. Use provider idempotency keys and reconcile ambiguous outcomes.
+- **Q: A slow Kafka consumer missed a day of data. What decides whether it can recover?** **A:** Actual retained records, compaction, offsets, and a recoverable external copy. Adding workers cannot recover expired records.
+- **Q: A Standard Step Functions task times out after charging a card. Can it retry?** **A:** Only with a stable payment idempotency key and outcome reconciliation; the workflow's execution guarantee does not settle an ambiguous remote effect.
+- **Q: A nightly data pipeline has backfills and dependencies. Step Functions or MWAA?** **A:** Use MWAA when the Airflow DAG/operator/backfill model is the requirement. Use Step Functions when AWS application-service orchestration and explicit state-machine control flow fit better.
+- **Q: Our SaaS exposes both records and events. AppFlow or EventBridge?** **A:** AppFlow moves supported SaaS datasets; EventBridge routes supported events. They can coexist, but neither should be chosen just because the source is SaaS.
+- **Q: Why did SNS FIFO still produce duplicate business effects?** **A:** Send deduplication has a finite window, Standard subscriptions remain at-least-once, and SQS consumer redelivery can repeat effects. Deduplicate the local effect atomically.
+- **Q: A migration from Classic to newer Custom EventBridge loses delayed deliveries. Why?** **A:** Inspect subscriber retry defaults: 5 minutes/5 retries differs from Classic's 24 hours/185 attempts. Configure retry/DLQ and retained replay deliberately.
+- **Q: Do API Gateway or AppSync Events replace a queue for reliable background work?** **A:** No. They provide API/client delivery. Persist accepted work in a queue/log and offer reconnect/status recovery separately.
+
+Verify current Region, service generation, engine/version, protocol, and quota support before using these selections in a production design.

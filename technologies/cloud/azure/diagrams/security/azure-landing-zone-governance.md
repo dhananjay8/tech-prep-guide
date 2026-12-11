@@ -48,8 +48,3 @@ exemptions and role scope independently.
 Automate a small mandatory baseline and self-service subscription vending;
 assign clear owners and time-bound exceptions. Track deployment failures,
 exemption age and onboarding time.
-
-## Sources
-
-- <https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/>
-- <https://learn.microsoft.com/en-us/azure/governance/policy/overview>

@@ -50,8 +50,3 @@ and verify the service's TLS hostname.
 No. Inspection requires a supported network design and explicit routes, policy
 settings and symmetric return paths. Validate effective routes instead of
 inferring inspection from a hub-and-spoke picture.
-
-## Sources
-
-- <https://learn.microsoft.com/en-us/azure/private-link/private-endpoint-dns-integration>
-- <https://learn.microsoft.com/en-us/azure/dns/dns-private-resolver-overview>

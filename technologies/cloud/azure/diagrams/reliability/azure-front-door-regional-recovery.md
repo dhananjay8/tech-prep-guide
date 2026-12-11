@@ -48,8 +48,3 @@ writes that did not replicate.
 Front Door has documented all-unhealthy routing behavior; do not assume it
 stops all traffic. Exercise this case, use application degraded responses and
 tune probe sensitivity against false failover.
-
-## Sources
-
-- <https://learn.microsoft.com/en-us/azure/frontdoor/routing-methods>
-- <https://learn.microsoft.com/en-us/azure/frontdoor/health-probes>

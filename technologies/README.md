@@ -11,21 +11,22 @@ cloud, DevOps, Kubernetes, Python, and testing.
 
 ## AWS
 
-- [AWS Staff/Principal Interview Prep](./cloud/aws/README.md)
-- [AWS Architecture Diagram Gallery](./cloud/aws/aws-staff-interview-diagrams-guide.md)
 - [AWS Notes](./cloud/aws/)
 
 ## Azure
 
-- [Azure Cloud Architecture Interview Prep](./cloud/azure/README.md)
-- [Azure Architecture Diagram Gallery](./cloud/azure/diagrams/README.md)
+- [Azure Notes](./cloud/azure/)
 - [Azure AKS Enterprise Diagram Preview](./cloud/azure/diagrams/compute/Azure-AKS-Enterprise.md)
-- [Azure Architecture Interview Guide](./cloud/azure/Azure-Architecture-Interview-Guide.md)
 
 ## Cloud Architecture
 
-- [Cloud Architecture Interview Playbook](./cloud/Cloud-Architecture-Interview-Playbook.md) — a vendor-neutral design framework and AWS/Azure service vocabulary.
-- [Visual Architecture Guides](./cloud/visual-architecture/Visual-Architecture-Index.md) — diagram and sequence presentation guides.
+- [Compute, Containers, and Delivery Cases](./cloud/architect-prep/Compute-Containers-and-Delivery-Cases.md)
+- [Networking, Security, and Governance Cases](./cloud/architect-prep/Networking-Security-and-Governance-Cases.md)
+- [Data, Storage, and Database Cases](./cloud/architect-prep/Data-Storage-and-Database-Cases.md)
+- [Messaging, Streaming, and Media Cases](./cloud/architect-prep/Messaging-Streaming-and-Media-Cases.md)
+- [Resilience and Disaster Recovery Cases](./cloud/architect-prep/Resilience-Disaster-Recovery-and-Operations-Cases.md)
+- [Cost, Performance, and Scaling Cases](./cloud/architect-prep/Cost-Performance-and-Scaling-Cases.md)
+- [Architecture Diagram Scenarios](./cloud/visual-architecture/Architecture-Diagram-Scenarios.md)
 
 ## Kubernetes
 

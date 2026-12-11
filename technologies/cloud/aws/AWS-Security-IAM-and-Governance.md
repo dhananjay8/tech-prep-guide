@@ -1,6 +1,75 @@
 # AWS Security, IAM & Governance — Staff/Principal Interview Deep Dive
 
-## 1. Authentication vs Authorization
+## 1. AWS resource and identity building blocks
+
+### Governance hierarchy: containers, not identities
+
+```text
+AWS Organization (optional; administered by its management account)
+   -> Organization root
+        -> OU(s), optionally nested
+             -> AWS account(s)
+                  -> Account-owned IAM identities and service resources
+
+Accounts can sit directly under the root; standalone accounts need no Organization.
+```
+
+| Building block | Purpose | Association / boundary |
+|---|---|---|
+| Organization | Central account governance and consolidated billing | One management account; member accounts belong to at most one Organization |
+| Organization root | Top container for OUs/accounts and policy attachments | One per Organization; **not** an AWS account root user |
+| Organizational unit (OU) | Group accounts with shared controls | An OU has one parent root/OU; an account has one parent root/OU; OUs can nest |
+| Management account | Administers the Organization and pays consolidated charges | Still an AWS account; keep workloads out because SCPs do not restrict its principals |
+| Member account | Owns identities/resources and provides a security/billing isolation boundary | Includes workload, security, and delegated-administrator accounts; delegation does not exempt an account from SCPs |
+| Service resource | A bucket, table, function, instance, key, and so on | Owned by an account; location, resource hierarchy, sharing, and authorization depend on the service |
+| Region / Availability Zone | Physical placement and failure domains | Not OU/IAM containers: an account can operate in many Regions; a Region has multiple AZs |
+
+- **Placement is a separate axis:** IAM users/roles are account-scoped and not recreated per Region. A VPC is regional; each subnet belongs to one VPC and one AZ. Other resources may be regional, zonal, or global.
+- **AWS Resource Groups and tags are organizational tools, not Azure-style RBAC scopes.** Grouping resources does not automatically grant or inherit access; use supported resource ARNs and policy conditions.
+- **Q: Is an AWS account the same thing as an IAM user?** **A:** No. The account owns resources, users, and roles; a user or role session is an identity acting within or across account boundaries.
+- **Q: Does moving an account to another OU change its IAM roles or move its resources?** **A:** No. It changes inherited Organization controls, which can change effective access; account ownership and resource placement remain unchanged.
+
+### Identity objects and their associations
+
+| Object | What it is | Important association |
+|---|---|---|
+| Account root user | The privileged identity of an AWS account | Distinct from the Organization root; protect for exceptional account tasks, not daily use |
+| IAM user | An account-local identity that can have long-lived credentials | Receives direct policies and policies from its IAM user groups |
+| IAM user group | A collection of IAM users for shared policy attachments | Users can join multiple groups; groups cannot contain roles or other groups and cannot be a policy `Principal` |
+| IAM role | A persistent account-local identity without standard long-lived credentials | Trust policy controls who may assume it; permissions policies control what its sessions may do |
+| Role session | A temporary assumed-role principal | STS credentials contain an access key ID, secret access key, and session token; one role can have many sessions |
+| AWS service principal | An AWS service identity, such as `lambda.amazonaws.com` | Can be trusted to assume a service role; not an Entra-style per-tenant service-principal object |
+| Instance profile | A container that associates an IAM role with EC2 | Contains at most one role; the same role/profile can support multiple instances |
+| Identity Center user/group | Workforce identity in Identity Center's identity source | Not an IAM user/group in every account; access uses account assignments and IAM role sessions |
+| Permission set | A reusable template for workforce permissions | Assign **user/group + permission set + target account**; Identity Center provisions a corresponding IAM role in that account |
+
+```text
+Workforce:
+IdP user/group -> Identity Center account assignment -> provisioned IAM role
+              -> temporary role session -> AWS API
+
+EC2 workload:
+Instance -> instance profile -> IAM role (trusts EC2) -> temporary credentials
+         -> resource API (authorized by policies, not by the profile itself)
+```
+
+- Lambda uses its execution role directly; ECS separates the **task role** (application AWS calls) from the **task execution role** (agent operations such as image pulls/log delivery). Do not grant application permissions to the host/node role by default.
+- `iam:PassRole` lets an authorized deployer pass an eligible same-account role to a service; it is **not** permission to assume that role. Review pass-role privileges together with resource create/update privileges.
+- **Q: Does a trust policy grant the role access to S3?** **A:** No. Trust grants a path to assuming the role; the role's permissions and applicable resource/guardrail policies authorize S3 actions afterward.
+- **Q: Can an IAM group be trusted by a cross-account role?** **A:** No. Trust a supported principal; give group members an identity policy allowing the relevant `sts:AssumeRole` call.
+- **Q: Is a permission set itself a temporary role?** **A:** No. It is a template; Identity Center manages persistent IAM roles in assigned accounts, and users receive temporary sessions of those roles.
+
+### Identifiers: account, identity, and resource
+
+| Identifier | Meaning | Example / trap |
+|---|---|---|
+| Account ID | 12-digit identifier for an AWS account | `111122223333`; not a credential |
+| ARN | Identifies a resource or principal | `arn:partition:service:region:account-id:resource`; some services omit Region/account fields |
+| Role ARN | Identifies the persistent IAM role | `arn:aws:iam::111122223333:role/AppRole` |
+| Role session ARN | Identifies an assumed-role session | `arn:aws:sts::111122223333:assumed-role/AppRole/run-1`; resource-policy evaluation distinguishes it from the role ARN |
+| Account principal | Delegates authority to an account in a resource/trust policy | `arn:aws:iam::111122223333:root` means the account principal, not only its root user |
+
+### Authentication vs authorization
 
 | Question | Authentication | Authorization |
 |---|---|---|
@@ -14,50 +83,31 @@ Staff answer: authentication proves identity; authorization evaluates policy.
 
 ## 2. IAM Policy Evaluation Logic
 
-AWS evaluates policies in a deterministic order. The final decision is **Deny unless explicitly allowed by every required policy type**.
+For IAM users and role sessions, access is denied by default unless an applicable granting path allows it and all relevant restrictions permit it. **Policy evaluation is not an AND of every identity and resource policy.** Same-account and cross-account paths differ; the account root user has default privileges but remains subject to applicable restrictions.
 
 ### Request flow
 
 ```text
-Principal makes API call
-   │
-   ▼
-AWS Enforcement Code
-   │
-   ├── 1. Is there an explicit Deny in any policy?
-   │      Yes -> DENY
-   │      No -> continue
-   │
-   ├── 2. Organization RCP allow? (if enabled)
-   │      No Allow -> DENY
-   │
-   ├── 3. Organization SCP allow? (if member account)
-   │      No Allow -> DENY
-   │
-   ├── 4. Identity-based policy allow?
-   │      No Allow -> DENY
-   │
-   ├── 5. Permissions boundary allow? (if attached)
-   │      No Allow -> DENY
-   │
-   ├── 6. Session policy allow? (if session)
-   │      No Allow -> DENY
-   │
-   ├── 7. Resource-based policy allow? (if resource has one)
-   │      For most services: Allow from identity OR resource is enough
-   │      For IAM trust / KMS: explicit allow required
-   │
-   └── 8. VPC endpoint policy allow? (if used)
-          No Allow -> DENY
-   ▼
-ALLOW
+Authenticated principal + action + resource + request context
+   -> Any applicable explicit Deny?                         -> DENY
+   -> Applicable SCP/RCP ceilings permit the action? No     -> DENY
+   -> A valid granting path exists? No                     -> DENY
+        Same account: identity OR eligible resource-policy grant
+        Cross account: caller-side AND resource-owner-side authorization
+   -> Boundary/session restrictions for that path pass? No -> DENY
+   -> Service-specific and endpoint-policy checks pass? No -> DENY
+   -> ALLOW (network reachability is still a separate requirement)
 ```
 
 Key rules:
 - **Explicit Deny always wins**.
 - **SCPs and RCPs do not grant permissions**; they limit maximum permissions.
-- For most resources, an **Allow in either identity-based or resource-based policy is sufficient**.
-- IAM role trust policies and KMS key policies are exceptions: they **must explicitly allow** the principal.
+- **Same account:** for many services, either an identity or resource policy can grant access; a resource policy does not have to contain an Allow merely because one exists.
+- **Cross account:** direct resource access generally needs the caller's identity Allow plus the owner's resource-policy Allow. AssumeRole is a separate path: after assumption, calls use the target role's identity.
+- Same-account grants directly to an IAM user ARN or role-session ARN can bypass **implicit** denies in identity/boundary/session policies; they never override an applicable **explicit** Deny. Grants to a role ARN remain limited by applicable boundary/session policies.
+- IAM role assumption requires trust-policy authorization. KMS key policy must directly authorize use, enable IAM delegation, or support the applicable grant; an IAM Allow alone is insufficient without key-policy support.
+- Absent boundary/session/endpoint policies are not missing-Allow failures. Apply only policies relevant to the principal, resource, and request path.
+- **Q: A bucket policy allows my role session, but an applicable SCP explicitly denies the action. What wins?** **A:** The Deny. A direct session grant is not an escape from Organization guardrails or any applicable explicit Deny.
 
 ---
 
@@ -66,6 +116,11 @@ Key rules:
 ### Identity-based policies
 
 Attached to users, groups, roles. Define what the principal can do.
+
+- **Managed policy:** reusable policy object attachable to multiple users/groups/roles; AWS-managed and customer-managed policies differ in who maintains them.
+- **Inline policy:** embedded in one user/group/role and shares that identity's lifecycle; not a reusable attachment.
+- User grants combine direct policies with policies from all its IAM groups. A role has its own policies; assuming it does not inherit the caller's previous permission set.
+- A role's trust policy is a separate resource-based policy, not one of its identity-based permissions policies.
 
 ```json
 {
@@ -95,23 +150,23 @@ Attached to resources (S3 bucket, Lambda, SNS/SQS topic, KMS key, IAM role trust
 
 ### Service Control Policies (SCPs)
 
-- Apply to OUs or accounts in an AWS Organization.
-- Set the **maximum permissions boundary** for principals in the account.
-- Do **not** apply to the management account or service-linked roles.
+- Attach to the Organization root, OUs, or accounts; require Organizations all-features mode and the SCP policy type enabled.
+- Set a **principal-permissions ceiling**, distinct from an IAM permissions-boundary policy attached to a user/role.
+- Restrict member-account IAM principals, including root users, but **not** management-account principals or service-linked roles. They do not constrain external principals merely because those principals access a member-account resource.
 - Common uses: deny Regions, deny root actions, require MFA, enforce encryption.
 
 ### Resource Control Policies (RCPs)
 
-- Newer Organizations feature.
-- Set maximum permissions boundary on **resources** in member accounts.
-- Complement SCPs (which apply to principals).
+- Attach to the Organization root, OUs, or accounts; require all-features mode and the RCP policy type enabled.
+- Restrict access to supported **resources** in member accounts, including access by external principals; do not cover management-account resources.
+- Complement SCPs (which constrain principals); service/action support must be checked, not assumed.
 
 ### Permissions boundaries
 
-Attached to IAM users/roles to define the **maximum** permissions they can ever receive, regardless of other identity policies.
+Attached to IAM users/roles to cap **identity-policy grants**, not to grant permissions. Same-account direct resource grants have the principal-specific exceptions described above.
 
 ```text
-Effective permissions = Identity policies ∩ Permissions boundary
+Identity-policy path = Identity policies ∩ Permissions boundary (if present)
 ```
 
 ### Session policies
@@ -119,8 +174,10 @@ Effective permissions = Identity policies ∩ Permissions boundary
 Passed when assuming a role or federating, further restricting the resulting session.
 
 ```text
-Effective session permissions = Role identity policy ∩ Permissions boundary ∩ Session policy
+Role identity-policy path = Role policies ∩ Boundary (if present) ∩ Session policy (if passed)
 ```
+
+Applicable SCPs/RCPs and explicit denies still constrain these paths.
 
 ---
 
@@ -137,7 +194,8 @@ Account A (Caller)                          Account B (Target)
    │
    │  Use temp creds to call services in Account B
    ▼
-Actions evaluated against CrossAccountRole permissions + Account B SCPs/RCPs
+Actions evaluated as the target role session:
+role permissions + applicable B SCPs + resource-owner RCPs + other applicable policies
 ```
 
 ### Trust policy vs IAM policy
@@ -147,7 +205,9 @@ Actions evaluated against CrossAccountRole permissions + Account B SCPs/RCPs
 | **IAM policy on caller** | Caller identity | Grants permission to call `sts:AssumeRole` |
 | **Trust policy on target role** | Target role | Specifies who is allowed to assume the role |
 
-Both must align.
+For **cross-account AssumeRole**, both must align. In the same account, directly trusting an IAM user can grant assumption without a separate identity Allow, subject to applicable restrictions.
+
+- The caller's original S3/DynamoDB permissions do not carry into the target role session. For a resource in a third account, re-evaluate cross-account authorization for that session and the third account.
 
 ### ExternalId for third-party access
 
@@ -187,8 +247,8 @@ User -> Google/Auth0/Cognito
 ### IAM Identity Center (successor to AWS SSO)
 
 - Centralized portal for workforce access.
-- Supports SAML 2.0 and OIDC.
-- Maps users/groups to permission sets (temporary IAM roles) across accounts.
+- External workforce IdP federation uses SAML 2.0; CLI sign-in uses Identity Center's OAuth/OIDC capabilities.
+- Maps users/groups through permission-set/account assignments to Identity Center-managed IAM roles; sessions are temporary, the roles are not.
 
 ---
 
@@ -254,8 +314,12 @@ Grants are an alternate permission mechanism used by AWS services to use keys on
 
 ### Organizations hierarchy
 
+This is a landing-zone example of the containment model in Section 1; OU names are design choices, not AWS-required levels.
+
 ```text
 AWS Organizations Root
+   │
+   ├── Management Account (organization administration / consolidated payer)
    │
    ├── Security OU
    │      ├── Log Archive Account
@@ -273,6 +337,14 @@ AWS Organizations Root
    └── Sandbox OU
           └── Sandbox Account
 ```
+
+### Policy inheritance and account associations
+
+- An account is under one root/OU, not several; nested OUs add inherited controls rather than duplicating account membership.
+- **SCP Allow:** an action needs an Allow at every level on the root -> OU(s) -> account path. Multiple policies at one level contribute their Allows; any applicable Deny on the path wins.
+- **No upward or sibling inheritance:** an account/child OU cannot override a parent SCP Deny by attaching `AdministratorAccess` or another Allow.
+- Organizations membership is **not** cross-account IAM trust and does not create network connectivity. Explicitly configure role trust/resource sharing and VPC connectivity where needed.
+- **Q: Do users inherit S3 permissions because their account is in a "Developers" OU?** **A:** No. OUs inherit guardrails, not grants; identity/resource policies or role sessions still supply the actual permission.
 
 ### Service Control Policy examples
 
@@ -343,7 +415,7 @@ Guardrail types:
 - Use root account for daily operations.
 - Put `*:*` in identity policies without conditions.
 - Share access keys across applications.
-- Forget that **resource-based policies can allow access even when identity policies deny** (for IAM users and role sessions).
+- Confuse an **implicit deny** with an **explicit Deny**: eligible same-account resource grants can overcome the former, never the latter.
 - Rely on SCPs alone for resource-level access control.
 
 ---
@@ -352,12 +424,12 @@ Guardrail types:
 
 ### IAM
 - **SCPs do not apply to the management account** or service-linked roles.
-- **Resource-based policies for IAM role ARNs** are limited by permissions boundaries and session policies.
-- **Resource-based policies for role session ARNs** bypass identity policies, permissions boundaries, and session policies.
-- **Role chaining**: a role can assume another role; max session duration cascades to the shortest remaining.
+- **Direct resource-policy grants to IAM role ARNs** are limited by implicit denies in applicable permissions boundaries/session policies.
+- **Same-account direct grants to IAM user or role-session ARNs** bypass applicable implicit identity/boundary/session denies, never explicit Deny. A wildcard `Principal` with an `aws:PrincipalArn` condition has different boundary/session semantics; do not treat it as a direct role-ARN grant.
+- **Role chaining**: assuming a role with another role's credentials caps the new CLI/API session at one hour, even when the target role allows a longer session.
 
 ### KMS
-- **Key policy is mandatory** for customer-managed keys; you cannot lock yourself out.
+- **Key policy controls authorization** for customer-managed keys. KMS has lockout safety checks, but unsafe policy changes can still lock you out; preserve an administration/recovery path.
 - **Deleting a KMS key** is destructive; use key disabling and waiting period.
 - **AWS managed keys** cannot have their key policy edited.
 - **KMS API calls cost money and can throttle**; large-scale systems must account for `kms:Decrypt` latency.
@@ -374,7 +446,7 @@ Guardrail types:
 - "In IAM, explicit Deny always wins; SCPs and RCPs set the ceiling of what is possible, but they never grant permissions."
 - "Cross-account access requires both sides: the caller needs sts:AssumeRole, and the target role's trust policy must trust the caller."
 - "Use envelope encryption: KMS protects the data key; the data key protects the data."
-- "Resource-based policies can bypass identity policy denials for IAM users and role sessions, but not for the role ARN itself when permissions boundaries or session policies exist."
+- "Same-account direct resource grants can overcome implicit identity-policy denies for IAM users and role sessions; explicit Deny always wins."
 - "GuardDuty is anomaly detection; Macie is sensitive-data discovery; Security Hub is the aggregation layer."
 - "Control Tower is an opinionated landing-zone orchestrator on top of Organizations and Config."
 
@@ -386,11 +458,11 @@ Guardrail types:
 
 | Policy | Attached To | Grants? | Limits? |
 |---|---|---|---|
-| Identity-based policy | User/Group/Role | Yes | No (alone) |
-| Resource-based policy | Resource | Yes (cross-account) | No |
-| Permissions boundary | User/Role | No | Yes (max ceiling) |
-| SCP | OU/Account | No | Yes (principal ceiling) |
-| RCP | OU/Account | No | Yes (resource ceiling) |
+| Identity-based policy | User/Group/Role | Yes | Can explicitly deny |
+| Resource-based policy | Resource | Yes (same/cross-account, service-dependent) | Can explicitly deny |
+| Permissions boundary | User/Role | No | Yes (identity-policy ceiling; direct-grant exceptions) |
+| SCP | Root/OU/Account | No | Yes (member-account principal ceiling; exceptions apply) |
+| RCP | Root/OU/Account | No | Yes (supported member-account resource ceiling) |
 | Session policy | Assumed role/federation session | No | Yes |
 | VPC endpoint policy | VPC endpoint | No | Yes (network path) |
 
@@ -471,15 +543,15 @@ Gotchas:
 
 | Feature | Service Control Policy (SCP) | Resource-Based Policy (RBP) |
 |---|---|---|
-| Scope | Organization-level (OU/account) | Individual resource |
-| Attachment | Account or OU | Specific resource |
+| Scope | Organization-level (root/OU/account) | Individual resource |
+| Attachment | Root, OU, or account | Specific resource |
 | Grants access? | No (only limits) | Yes |
 | Cross-account use | Indirect (limits what accounts can do) | Direct (allows external principals) |
 | Inheritance | Cascades root → OU → account | No inheritance |
-| Enforced on | All IAM identities in the account | Any principal accessing the resource |
+| Enforced on | Member-account principals, including root; management-account/service-linked-role exceptions | Principals covered by its statements when accessing the resource |
 | Typical example | Deny `s3:DeleteBucket` across an OU | Allow Account B to read an S3 bucket |
 
-Key rule: **Access is allowed only when IAM, SCP, and resource-based policy all align** (with exceptions for resource-based policies that can bypass identity policy denials for users/role sessions).
+Key rule: **An applicable granting path must exist and all applicable restrictions must permit it.** Same-account identity and resource Allows are not universally both required; cross-account direct access generally requires both sides.
 
 ---
 
@@ -491,15 +563,15 @@ Identity Center is the modern way to manage workforce access to AWS accounts and
 Corporate IdP (Azure AD / Okta / Google)
    │
    ├── SCIM provisioning -> users and groups sync
-   └── SAML / OIDC federation
+   └── SAML federation from external IdP
    │
    ▼
 IAM Identity Center
    │
-   ├── Permission Sets (reusable IAM policies)
-   └── Account Assignments
+   ├── Permission Sets (reusable permission templates)
+   └── Account Assignments (user/group + permission set + account)
           │
-          └── Creates temporary IAM role in target account
+          └── Provisions persistent IAM role in target account
    │
    ▼
 Temporary STS credentials for Console / CLI / SDK
@@ -544,30 +616,17 @@ Security and governance also mean controlling spend.
 
 ---
 
-## 20. Textual Mind Map: AWS Authorization Decision Flow
+## 20. Worked hierarchy and authorization examples
 
-```text
-Principal makes request
-   │
-   ├── Explicit Deny anywhere? -> DENY
-   │
-   ├── Organization RCP allow? -> if not, DENY
-   │
-   ├── Organization SCP allow? -> if not, DENY
-   │
-   ├── Identity-based policy allow? -> if not, DENY
-   │
-   ├── Permissions boundary allow? -> if not, DENY
-   │
-   ├── Session policy allow? -> if not, DENY
-   │
-   ├── Resource-based policy allow? (if resource has one)
-   │      └── IAM role trust / KMS key -> must explicitly allow
-   │
-   └── VPC endpoint policy allow? -> if not, DENY
-   │
-   ALLOW
-```
+| Scenario | Result / reasoning |
+|---|---|
+| Same-account role has `s3:GetObject`; bucket policy has no matching Allow or Deny | Identity-policy path can grant access; check boundary/session/Organization restrictions and object encryption |
+| Identity Center group receives an admin permission set in Dev only | Members can obtain the provisioned Dev role's sessions, not automatically access Prod |
+| Prod account attaches an Allow below an OU's explicit `ec2:RunInstances` Deny | Still denied: a child cannot override the inherited SCP Deny |
+| Account A role reads Account B's bucket without assuming a B role | Generally needs A's identity Allow and B's bucket-policy Allow; evaluate A principal SCPs and B resource RCPs |
+| EC2 and a bucket share an account, Region, or resource-group tag | No implicit grant: the instance's role session still needs authorization and a working network path |
+
+- **Q: My Lambda role can read an SSE-KMS object in S3; why does the read still fail?** **A:** S3 authorization and KMS authorization are separate. Check `kms:Decrypt`, key-policy/grant support, applicable Denies, and the encryption context rather than adding broader S3 access.
 
 ---
 
@@ -606,7 +665,7 @@ Pair these with SCPs, VPC endpoint policies, and resource policies to build a da
 
 ## 24. VPC Endpoint Policy as a Network Guardrail
 
-Interface and gateway endpoints support endpoint policies. Example: restrict S3 access to only approved buckets.
+For services/endpoints that support endpoint policies, these policies restrict the requests using that endpoint. Example: restrict S3 access to only approved buckets.
 
 ```json
 {
