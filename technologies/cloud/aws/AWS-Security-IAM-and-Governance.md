@@ -379,12 +379,13 @@ Guardrail types:
 ### Amazon GuardDuty
 
 - Continuous threat detection using ML + threat intelligence.
-- Monitors CloudTrail, VPC Flow Logs, DNS logs.
+- Analyzes independent streams of CloudTrail management events, VPC flow data, and Route 53 Resolver DNS queries; additional protection plans cover other supported sources.
 - Finds compromised instances, reconnaissance, data exfiltration, crypto-mining.
+- Detection produces findings, not an automatic guarantee of blocking or remediation. Configure response actions, ownership, and investigation separately.
 
 ### Amazon Macie
 
-- Discovers and protects sensitive data (PII) in S3.
+- Discovers and classifies sensitive data, such as PII, in S3; access controls and encryption must still be configured separately.
 - Automated discovery, classification, risk scoring.
 - Integrates with EventBridge for alerting.
 
@@ -398,6 +399,24 @@ Guardrail types:
 - Records resource configuration changes over time.
 - Config rules evaluate compliance.
 - Conformance packs deploy a set of rules and remediation templates.
+
+### Operational monitoring, audit, and security decisions
+
+| Service | Question answered | Important boundary |
+|---|---|---|
+| CloudWatch | Is the workload healthy and meeting its SLO? | Collects metrics, logs, and alarms; guest memory requires an agent or other instrumentation |
+| CloudTrail | Who performed a supported AWS action, when, and from where? | Management events and configured data events differ; it is not a record of every application action |
+| AWS Config | What was the resource configuration, and does it match a rule? | Records supported configured resource types; compliance evaluation is not the same as preventing a change |
+| GuardDuty | Does observed activity look suspicious? | Findings require triage; foundational telemetry is consumed independently of customer-created trails and flow logs |
+| Inspector | Which supported workloads have vulnerabilities or network exposure findings? | Coverage depends on enabled scanning, resource type, and service support; it does not fix application vulnerabilities automatically |
+| Macie | Where might sensitive data exist in S3? | Discovery and classification are not substitutes for S3 access controls |
+| Security Hub | Which security findings and control results need centralized review? | Aggregation is not the same as detection, containment, or remediation |
+| Detective | How are identities, resources, and related activities connected during an investigation? | Investigation context supports analysts; it does not establish root cause by itself |
+
+- **Audit trap:** CloudTrail Event history provides recent management-event history; object-level S3 access and other supported data events need explicit selection and can incur charges. Configure an organization trail, protected retention, and selectors for the actual audit requirement.
+- **Example:** a public-bucket incident calls for CloudTrail to investigate the change, Config to examine recorded configuration/compliance, GuardDuty to surface suspicious behavior, and Security Hub to consolidate findings. CloudWatch measures operational impact; none alone proves the full cause.
+- **Q: Does GuardDuty require a customer-created CloudTrail trail or VPC Flow Log?** **A:** No for its foundational data sources. Create and retain your own logs separately when audit, querying, or retention requires them.
+- **Q: Does CloudTrail record every S3 object read by default?** **A:** No. Select the required S3 data events; default management-event logging is not an object-access audit.
 
 ---
 

@@ -5,7 +5,13 @@ Structured system design preparation for product-company interviews.
 ## Core Guides
 - [Topics and Study Tracks](./guides/Topics.md)
 - [Case Study References](./guides/Case_Studies.md)
-- [FortiRecon Director Case](../interview-prep/companies/FortiRecon/README.md)
+- [FortiRecon Director Case](./companies/FortiRecon/README.md)
+
+## Preparation Tracks
+- [Machine coding](./machine-coding/README.md)
+- [Company interview prep](./companies/README.md)
+- [Design patterns](./design-patterns/README.md)
+- [Databases and SQL](./databases/README.md)
 
 ## Design Problem Index
 
@@ -36,7 +42,7 @@ Structured system design preparation for product-company interviews.
 | 23 | [Web Crawler](./scenarios/23-web-crawler.md) | Medium |
 | 24 | [CDN](./scenarios/24-cdn.md) | Medium |
 | 25 | [Stock Exchange](./scenarios/25-stock-exchange.md) | Hard |
-| 26 | [FortiRecon EASM + DRP (Director)](../interview-prep/companies/FortiRecon/README.md) | Hard |
+| 26 | [FortiRecon EASM + DRP (Director)](./companies/FortiRecon/README.md) | Hard |
 
 ## Interview Execution
 - Use the [interview template](./guides/_interview-template.md) for timed practice.

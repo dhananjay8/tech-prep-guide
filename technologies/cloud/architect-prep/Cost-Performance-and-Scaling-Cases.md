@@ -10,6 +10,9 @@
 6. **Price the stable baseline:** consider Savings Plans or Reserved Instances after rightsizing; compare coverage, term, utilization, and restrictions.
 7. **Validate:** canary, compare cost and latency/error metrics, monitor, document owner, and retain a tested rollback.
 
+- **Storage and delivery:** select S3 Standard for frequently accessed data; evaluate Intelligent-Tiering for uncertain access and lifecycle transitions to archive classes for colder data. Compare monitoring/minimum-duration and retrieval costs, access latency, and restore requirements. CloudFront can reduce repeated origin requests when caching and invalidation match the workload.
+- **Network:** use S3/DynamoDB gateway endpoints or appropriate interface endpoints where they fit; compare NAT processing saved against endpoint, transfer, and operational charges. Preserve required egress and test authorization and DNS.
+
 **Avoid:** fixed savings promises, choosing an instance from user count alone, committing before rightsizing, or optimizing spend while breaking reliability.
 
 - **Reported case (attributed, not a forecast):** a startup's bill fell from roughly $12K/month to about $3.5K/month at the same ~500-user load — a combination of right-sizing (dropping an oversized instance class to one that actually matched load), adding a cache in front of the database plus a CDN for static assets, scaling workers down during off-peak hours instead of running peak capacity around the clock, and moving the stable baseline onto a committed-use discount. Treat the ~70% figure as one attributed outcome of several combined changes, not a number you can promise before measuring the actual workload.
@@ -194,3 +197,14 @@ When a design spans more than one cloud, or replicates data across clouds:
 - **Trade-off:** a deallocated VM releases its dynamic private IP (unless it's a static one) and loses any temporary disk contents; plan for that in automation that relies on scheduled start/stop.
 - **Prove:** check the VM's actual power state after every scheduled "stop," and compare compute cost before and after automating deallocation — storage (the OS/data disks) keeps billing either way, so the savings only show up in the compute line.
 - **Q: If storage still bills while a VM is deallocated, is stopping it even worth doing?** **A:** Yes for compute-heavy VM sizes, since compute is usually the larger share of the bill. For dev/test environments running on-and-off, scheduled deallocation is still one of the simplest, highest-leverage cost actions — just don't expect it to zero out the bill, since attached disks keep costing money.
+
+## 17. Disk-processing fleet: capacity and cost
+
+- **Problem:** a scanning or backup workload attaches disks to worker machines. Oversized workers waste money, but too many parallel attachments or reads can exhaust provider limits and hurt completion time.
+- **Investigate:** measure disks per job, attach latency/errors, queue age, active workers, disk IOPS/throughput, host bandwidth, completion time, and cost per disk/job. Check machine-specific attachment limits, including boot disks and any shared attachment slots.
+- **Decision:** select the smallest machine type that satisfies attachment capacity, compute, memory, and aggregate I/O needs. Use bounded, adaptive concurrency: increase gradually while throughput and latency are healthy; reduce on throttling, failures, or saturation. Apply provider quotas and a hard worker/attachment ceiling.
+- **Failure:** too much concurrency can cause attachment-limit errors, API throttling, disk contention, and costly retries; too little leaves workers idle. Bound retries with jitter and a deadline; ensure cleanup detaches temporary disks and removes only explicitly owned resources after validation.
+- **Azure snapshot workflow:** evaluate whether a separate snapshot-copy step is actually required. Remove it only when the supported source-to-disk path meets location, subscription, access, encryption, consistency, and recovery requirements. A snapshot or a restored disk may have background-copy/readiness constraints; wait for the applicable supported state.
+- **Prove:** compare cost per completed scan, throughput, queue age, p95 completion time, throttles, orphaned resources, and result correctness under normal and peak load. Test cancellation, partial failure, cleanup, and restore before production rollout.
+- **Q: Does a smaller machine always reduce total job cost?** **A:** No. Longer runtime, I/O bottlenecks, extra workers, or retries may cost more. Compare total cost per successful job while meeting its SLO.
+- **Q: Can every snapshot copy be removed?** **A:** No. A copy may be needed for cross-region recovery, isolation, sharing, or compliance; preserve it unless the alternative is supported and tested against those requirements.

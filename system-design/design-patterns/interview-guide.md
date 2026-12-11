@@ -79,6 +79,6 @@ MVC/MVVM are architectural patterns, not GoF patterns.
 ## Practice path
 
 Read the [pattern index](./README.md), explain one pattern without notes, then
-implement a small example. The [Machine Coding questions](../../practice/machine-coding/README.md)
+implement a small example. The [Machine Coding questions](../machine-coding/README.md)
 provide places to apply Observer, Strategy, Command, and composition in a
 larger feature.

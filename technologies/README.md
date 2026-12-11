@@ -67,7 +67,7 @@ cloud, DevOps, Kubernetes, Python, and testing.
 
 ## Company and Role Preparation
 
-- [Company-specific Interview Guides](../interview-prep/companies/README.md)
+- [Company-specific Interview Guides](../system-design/companies/README.md)
 
 ## How to Use
 

@@ -12,7 +12,7 @@ memorizing a code template.
 4. Use the [Top Interview 150 index](../study-plans/top-interview-150.md#leetcode-top-150-interview-problems) to select a problem and open its solution only after attempting it.
 5. Use `pattern-links.md` for optional external references; prefer the local notes and problems when revising.
 6. Review legacy notes only when you need additional examples: `DSA - NOTES.txt`, `DSA - Patterns.txt`.
-7. For object-oriented design rounds, see the [Design Patterns interview guide](../../software-design/design-patterns/interview-guide.md).
+7. For object-oriented design rounds, see the [Design Patterns interview guide](../../system-design/design-patterns/interview-guide.md).
 
 ## Interview practice loop (60–90 minutes)
 

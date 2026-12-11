@@ -71,6 +71,14 @@ A subnet is **public only because its route table points 0.0.0.0/0 to an IGW**; 
 | Typical use | Public ALB/EC2 | Private subnet updates/APIs |
 | Cost | No hourly charge | Hourly + data processing charge |
 
+### NAT capacity and operating limits
+
+- A **public NAT gateway** uses an Elastic IP and a public-subnet route to an IGW; private workloads route `0.0.0.0/0` to the NAT gateway. A private NAT gateway is a different connectivity option, not an internet-egress replacement.
+- A zonal NAT gateway starts at **5 Gbps**, scales to **100 Gbps**, and scales from **1 million to 10 million packets/second**. These are gateway limits, not a guaranteed application throughput.
+- Each NAT IPv4 address supports up to **55,000 concurrent connections per destination IP, destination port, and protocol**. Connection reuse reduces pressure; extra NAT addresses or separate egress paths add capacity, subject to quotas and partner allowlists.
+- Diagnose connection exhaustion with `ErrorPortAllocation`; correlate `PacketsDropCount`, connection counts, and downstream errors. Adding application replicas alone can increase NAT pressure.
+- NAT gateways do not accept security groups. Apply workload SGs and appropriate subnet NACLs; public NAT incurs hourly, processing, and applicable transfer charges.
+
 ### Outbound-only IPv6 with Egress-Only IGW
 
 IPv6 addresses are globally unique, but internet reachability depends on routes and security controls. Use an **Egress-Only Internet Gateway** route for outbound-only IPv6 access; it blocks internet-initiated connections.
@@ -83,7 +91,7 @@ IPv6 addresses are globally unique, but internet reachability depends on routes 
 |---|---|---|
 | Scope | ENI / resource | Subnet |
 | Stateful | Yes | No |
-| Default behavior | Deny all inbound, allow outbound | Allow all |
+| Default behavior | New SG: no inbound, outbound allowed; rules can change | Default NACL allows all; new custom NACL initially denies all |
 | Rule type | Allow only | Allow + Deny |
 | Evaluation | All rules evaluated together | Rules evaluated in number order |
 | Return traffic | Automatically allowed | Must be explicitly allowed |
@@ -95,6 +103,14 @@ Production pattern:
 ### NACL evaluation trap
 
 NACL rules are evaluated starting from the lowest rule number; the **first matching rule wins**, regardless of any higher-numbered rule that would otherwise contradict it. A broad `ALLOW` at a low rule number (for example, allow `0.0.0.0/0` on 443 at rule 100) silently defeats a `DENY` added afterward at a higher number (rule 200). Place explicit `DENY` rules at a lower number than any broad `ALLOW` they must override, and verify by rule number, not by creation order.
+
+### Return ports and multiple interfaces
+
+- For an external client connecting to HTTPS, the server subnet's NACL needs inbound destination port **443** and outbound access to the client's **ephemeral destination port**. For an outbound HTTPS client, the directions reverse.
+- Ephemeral ranges depend on the client OS and intermediate services: a common Linux range is `32768-60999`, modern Windows commonly uses `49152-65535`, and NAT gateways use `1024-65535`. Verify the real range; do not assume every client uses one OS default.
+- SGs automatically permit tracked response traffic; they do not need a separate ephemeral-port return rule. NACLs and OS firewalls still need correct bidirectional rules.
+- With two EC2 ENIs in different subnets, Linux may reply through the wrong interface or drop ingress through strict reverse-path filtering (`rp_filter`). Inspect `ip rule`, `ip route`, and per-interface settings; use source-based policy routing with the correct subnet gateway. Do not blindly disable filtering globally.
+- **Q: Does TGW Appliance Mode fix a two-ENI Linux host's return route?** **A:** No. Appliance Mode controls the inspection attachment's flow path; the host still needs correct OS routing and filtering.
 
 ---
 
@@ -136,7 +152,7 @@ TGW is a regional cloud router that supports transitive routing. Key capabilitie
 By default, TGW keeps a flow's egress traffic in its originating AZ but does not guarantee the return path uses the same appliance instance when a multi-AZ inspection VPC is involved. Stateful appliances (firewalls, IDS/IPS) then see only one direction of a flow and drop it.
 
 - **Appliance Mode**, enabled on the inspection VPC's attachment, pins both directions of a flow to the same AZ's appliance for the life of the flow, including internet-bound traffic.
-- Appliance Mode requires route propagation enabled on the attachment's TGW route table; without it, TGW falls back to flow-hash AZ selection and same-AZ traffic can cross AZs unexpectedly.
+- Correct VPC and TGW route-table associations and routes must steer both directions through inspection. Routes can be static or propagated; route propagation is not a prerequisite for Appliance Mode.
 - Deploy an appliance instance in every AZ used by Appliance Mode; a single-AZ appliance reintroduces a cross-AZ dependency for flows originating elsewhere.
 
 ### AWS PrivateLink and VPC Endpoints
@@ -158,6 +174,30 @@ Two endpoint types:
 |---|---|---|---|
 | **Gateway Endpoint** | S3, DynamoDB | Route table target | Free, no ENI |
 | **Interface Endpoint** | Most AWS services + PrivateLink SaaS | ENI in subnet | Hourly per ENI + data processing |
+
+| Concern | Gateway endpoint | Interface endpoint |
+|---|---|---|
+| Traffic destination | Service's public address, reached through a service-prefix-list route | Endpoint ENI's private address, usually via private DNS |
+| Cross-VPC / hybrid use | Cannot extend through peering, TGW, VPN, or Direct Connect; create an endpoint in each consuming VPC | Reachable through supported routed connectivity with correct DNS and security controls |
+| Filtering | Workload SG, subnet NACL, endpoint policy, and service permissions | Endpoint SG on TCP 443, workload rules, endpoint policy where supported, and service permissions |
+| Cost | No additional endpoint charge | Hourly per AZ and processing charges; cross-AZ transfer may also apply |
+
+Gateway endpoints do **not** use PrivateLink. For same-Region S3/DynamoDB, their service-prefix-list route normally wins over the less-specific NAT/IGW default route; associate every required subnet route table.
+
+### Private endpoint DNS and container dependencies
+
+- Enable VPC `enableDnsSupport` and `enableDnsHostnames`, plus the interface endpoint's **private DNS**, when using the normal AWS service hostname. Custom DNS needs a correct forwarding/private-zone path; creating an endpoint does not rewrite arbitrary DNS servers.
+- Resolve the hostname from the actual task/pod/instance. A private ENI answer proves DNS mapping, not successful routing or IAM authorization. Check endpoint SG ingress on TCP 443, workload egress, endpoint policy, resource policy, and execution-role permissions.
+
+| Private Fargate dependency | Endpoint or path |
+|---|---|
+| ECR authentication/API and registry | Interface endpoints `com.amazonaws.<region>.ecr.api` and `com.amazonaws.<region>.ecr.dkr` |
+| ECR image layers in S3 | S3 gateway endpoint associated with the task subnet route tables |
+| Configured Secrets Manager secrets | `com.amazonaws.<region>.secretsmanager` |
+| `awslogs` delivery | `com.amazonaws.<region>.logs` |
+| Other registries or external APIs | Explicit NAT/other supported egress; ECR endpoints do not cover them |
+
+For current Linux Fargate platform versions, plan both ECR endpoints plus S3 access. Fargate tasks do not require ECS control-plane interface endpoints merely to run; add service-specific paths for the features actually used. Image pulls and configured secrets/logging use the **execution role**, while application SDK calls use the **task role**.
 
 PrivateLink advantages:
 - Works even with **overlapping CIDRs** between consumer and provider.
@@ -307,10 +347,12 @@ Key behaviors:
 
 ### Recovering the real viewer IP behind CloudFront
 
-CloudFront terminates the viewer's TCP connection, so a custom origin sees CloudFront's edge IP as the source address unless the viewer IP is forwarded explicitly:
-- CloudFront adds (or appends to) an `X-Forwarded-For` header containing the viewer's IP before the edge server's own IP.
-- Read the **left-most** address in `X-Forwarded-For` as the viewer IP; anything a downstream proxy (ALB, API Gateway) appends lands after it.
-- Do not restrict access by the address CloudFront forwards to the origin without validating it came through CloudFront; an unrestricted origin lets a caller spoof `X-Forwarded-For` directly.
+CloudFront terminates the viewer's TCP connection, so the origin's TCP peer is CloudFront, not the viewer:
+- Without an existing `X-Forwarded-For`, CloudFront creates it from the viewer's connection IP. With an existing header, CloudFront **appends** the observed viewer IP; earlier entries can be viewer-supplied.
+- An ALB in its default append mode then appends its observed CloudFront peer IP. Parse the chain **right to left**, trusting only the explicitly configured proxy path; never assume the left-most value is genuine.
+- Example: a viewer sends a spoofed `192.0.2.10`; CloudFront observes `198.51.100.20`; ALB sees edge IP `203.0.113.30`. The app may receive `192.0.2.10, 198.51.100.20, 203.0.113.30`: the viewer is `198.51.100.20`, not the first entry.
+- Alternatively, forward CloudFront-generated `CloudFront-Viewer-Address` through an origin request policy. Parse its IP/port safely, including IPv6, and accept it only on the protected CloudFront origin path.
+- Restrict direct origin access independently. An arbitrary forwarded header is not authentication; test spoofed headers and alternate routes before using the value for access control or rate limiting.
 
 ### Restricting a custom origin to CloudFront only
 
@@ -383,6 +425,27 @@ Use Global Accelerator when:
 | Throttling/auth | Basic | No | Built-in |
 | Latency | Low | Ultra-low | Slightly higher |
 | Use case | Microservices HTTP | TCP/VoIP/gaming | Serverless APIs, external developers |
+
+### TLS, health checks, and legacy load balancers
+
+| Concern | ALB | NLB |
+|---|---|---|
+| TLS | HTTPS listener terminates TLS; HTTPS targets create a separate encrypted backend connection | TLS listener terminates TLS; TCP listener on 443 can pass encrypted traffic through for termination at the target |
+| Health checks | HTTP/HTTPS path and configurable response-code matcher; gRPC uses its own health-check settings | TCP, HTTP, or HTTPS checks; a TCP success alone does not prove an HTTP business operation works |
+| Client address | Reverse proxy; use a validated forwarded-header chain | Preservation depends on target type, protocol, and target-group settings; Proxy Protocol v2 requires target support |
+| Addressing | DNS endpoint; do not hardcode changing node IPs | Static address per enabled AZ; use EIPs where supported for internet-facing IPv4 |
+
+- **Classic Load Balancer (CLB)** is the previous-generation option with HTTP/HTTPS and TCP/SSL listeners. Recognize it in legacy migrations; prefer ALB or NLB for new designs based on routing/protocol needs.
+- Do not claim NLB is always cheaper: compare load-balancer hours, LCU/NLCU dimensions, TLS processing, traffic, and transfer costs.
+- For fixed inbound IPs in front of an ALB, use Global Accelerator or a supported NLB-to-ALB target configuration. This is different from fixing outbound API-call source IPs with NAT.
+
+### ALB health-check and HTTP-error diagnosis
+
+1. Verify target registration, enabled AZ, application bind address (`0.0.0.0` or the appropriate interface), target port, and health-check protocol/path.
+2. Permit **ALB SG -> target SG** on application/health ports and ALB SG egress to targets; allow NACL return ports on both sides.
+3. Test the health URL from the VPC using the actual target address and health-check Host header. Default HTTP success is **200**; a login or HTTPS redirect commonly fails unless deliberately included in the matcher. Prefer a dedicated, unauthenticated health endpoint.
+4. Separate **timeout** from **502**: timeouts suggest reachability or a slow target; ALB-generated 502 can indicate a target reset, malformed response, or backend TLS handshake failure. Compare `elb_status_code` and `target_status_code` in access logs.
+5. Use target-health reason codes and `HTTPCode_ELB_5XX_Count` versus target 5xx metrics; do not hide a protocol/configuration error by simply extending timeouts.
 
 ### Tiered load balancers: public-facing vs internal
 
@@ -661,10 +724,14 @@ Always plan dual DX locations and use BGP for automatic failover.
 
 ### EKS / container networking gotcha
 
-EKS pods consume VPC IPs. A `/22` pod subnet can exhaust quickly. Solutions:
-- Use **prefix delegation** to assign /28 prefixes to nodes.
-- Use **IPv6** or custom CNI to decouple pod IPs from VPC.
-- Size subnets for **peak pod density**, not just nodes.
+With the default IPv4 VPC CNI, pods consume VPC IPs. Diagnose `InsufficientFreeAddressesInSubnet` and CNI allocation errors using subnet free addresses, node ENI limits, warm pools, and peak rollout demand.
+
+- Existing subnets cannot simply be resized in place. Add a non-overlapping **secondary VPC CIDR**, create larger subnets, and migrate/recreate node capacity; adding a CIDR alone does not move pods. Ranges such as `100.64.0.0/16` are examples, not universal defaults: check corporate, VPN, carrier, and service overlap.
+- **VPC CNI custom networking** can allocate pods from separate pod subnets using `ENIConfig`; plan AZ mapping, routes, and security groups. It conserves the original node-subnet range but still consumes VPC addresses.
+- **IPv4 prefix delegation** uses `ENABLE_PREFIX_DELEGATION=true` and `/28` blocks, each containing 16 addresses. Use a supported VPC CNI version and instance type; adjust kubelet `max-pods` appropriately.
+- Prefix allocation needs **contiguous aligned /28 blocks**, not just enough scattered free IPs. `InsufficientCidrBlocks` can occur in a fragmented subnet; use new subnets or subnet CIDR reservations. Tune `WARM_PREFIX_TARGET`, `WARM_IP_TARGET`, and `MINIMUM_IP_TARGET` to balance startup speed and address use.
+- IPv6 clusters or a deliberately chosen alternative networking model can reduce IPv4 pressure; do not equate VPC CNI custom networking with a non-VPC overlay.
+- Size for nodes, pods, platform ENIs, warm capacity, rolling-update surge, and a lost AZ. **Prove:** a scale-out plus rollout succeeds at peak load without IP allocation errors.
 
 ---
 
@@ -804,9 +871,9 @@ When to use which:
 | NAT Gateway | Hourly per gateway + per-GB data processing; one per AZ for HA |
 | PrivateLink / Interface endpoints | Hourly per ENI + per-GB data processing |
 | Transit Gateway | Hourly per attachment + per-GB processed |
-| Cross-AZ traffic | Charged even within same VPC if traffic crosses AZ |
+| Cross-AZ traffic | Service/path-specific charges and exemptions; do not assume a universal per-GB price |
 | Direct Connect | Port hourly + data transfer out; no free egress |
-| CloudFront | Cache misses generate origin fetch data-transfer charges |
+| CloudFront | Cache misses can add origin requests/compute and origin-specific transfer costs; AWS-origin transfer to CloudFront is generally waived |
 
 ---
 

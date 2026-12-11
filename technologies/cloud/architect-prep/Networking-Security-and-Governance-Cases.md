@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Public application | CloudFront/WAF -> internet-facing ALB -> private app | IGW and routes enable the VPC path; an IGW is not an application proxy |
 | Private workload outbound internet | NAT gateway -> internet gateway | NAT is not an inbound access mechanism; per-AZ design avoids a single-AZ dependency at extra cost |
-| Private S3/DynamoDB access | Gateway endpoint | Check route tables, endpoint policy, and service/region scope |
+| Private S3/DynamoDB access | Gateway endpoint | Associate consuming subnet route tables; it cannot be extended through peering/TGW or to on-premises clients |
 | Private AWS API or exposed service | Interface endpoint / PrivateLink | Endpoint ENIs, DNS, security groups, endpoint policies, and costs matter |
 | Two networks, simple connectivity | VPC peering | Non-transitive; overlapping CIDRs and routes constrain it |
 | Many VPCs and hybrid networks | Transit Gateway | Route tables, segmentation, propagation, and data-processing costs matter |
@@ -17,7 +17,7 @@
 | Workload versus subnet firewall | Security groups / network ACLs | SGs are stateful allow rules; NACLs are stateless and require return-path rules |
 | Regional availability / regional DR | Multi-AZ / multi-region | Regional recovery requires independent data, traffic, and operational plans |
 
-For centralized inspection, ensure symmetric routing through the stateful firewall; on Transit Gateway this means enabling Appliance Mode with route propagation and an appliance in every AZ it spans. Centralized egress can simplify policy but adds shared failure domains and transfer/processing costs. A VPC endpoint is not always cheaper: compare endpoint hourly/processing charges against NAT, routing, and traffic volume.
+For centralized inspection, ensure symmetric routing through the stateful firewall; on Transit Gateway, enable Appliance Mode on the inspection attachment and configure routes and appliance capacity in the required AZs. Static or propagated routes can provide reachability; propagation is not an Appliance Mode prerequisite. Centralized egress can simplify policy but adds shared failure domains and transfer/processing costs. A VPC endpoint is not always cheaper: compare endpoint hourly/processing charges against NAT, routing, and traffic volume.
 
 - **Q: How do you connect 100 VPCs?** **A:** Compare Transit Gateway with peering based on routing scale, segmentation, hybrid access, DNS, inspection, ownership, and cost. Do not create a mesh without a reason.
 - **Q: Are endpoints always cheaper than NAT?** **A:** No. Gateway and interface endpoints have different cost models; compare hourly, processing, cross-AZ, and operational costs for the actual traffic.
@@ -31,16 +31,36 @@ Trace the path in order: **DNS -> route table -> endpoint/NAT/IGW -> security gr
 | Public EC2/ALB is unreachable | Public IPv4/IPv6 addressing as applicable, subnet route to IGW, security-group ingress, NACL return ports, listener, and target health |
 | Private instance cannot reach the internet | Private-subnet default route to NAT, NAT in a public subnet with route to IGW, NAT EIP for public NAT, DNS, security-group egress, and NACL return rules |
 | Lambda in a VPC cannot call a public API | VPC attachment does not provide internet egress; check subnet routes/NAT or use the service's private endpoint |
-| Private Fargate task cannot start or pull an image | Check ECR API and registry endpoints, S3 image-layer access, DNS, endpoint policies/security groups, or valid NAT egress |
+| Private Fargate task cannot start or pull an image | Check `ecr.api`/`ecr.dkr` interface endpoints, S3 gateway-endpoint routes for image layers, `secretsmanager`/`logs` when used, TCP 443, execution-role permissions, or valid NAT egress |
 | VPC peering traffic fails | Add routes in both VPCs, verify security rules and non-overlapping CIDRs; peering is non-transitive and does not provide edge-to-edge routing to another peer's VPN/DX |
-| AWS service endpoint fails from a private subnet | Verify the endpoint type, endpoint ENIs/routes, private DNS, endpoint policy, security group, and service resource policy |
+| AWS service endpoint fails from a private subnet | Check `enableDnsSupport`, `enableDnsHostnames`, endpoint private DNS, and actual workload resolution; then endpoint ENIs/routes, TCP 443, endpoint policy, and service permissions |
 | Cross-VPC/on-prem name lookup fails | Check Route 53 Resolver inbound/outbound endpoints, forwarding rules, private hosted-zone associations, and DNS return paths |
 | Stateful inspection drops intermittent traffic | Confirm both directions traverse the same firewall path; inspect route tables, appliance health, and Flow Logs |
 | CloudFront users can bypass edge controls | Restrict direct access to the origin with the appropriate origin access control; use OAC for S3 origins and network/application controls for custom origins |
+| ALB target health fails or requests return 502 | Check app bind address, ALB-to-target SG rules, NACL return ports, target port/protocol, health path/Host header, and response matcher; distinguish target reset/malformed response/backend TLS from timeout |
+| EKS cannot allocate pod IPs | Check VPC CNI/ENI limits, free addresses, warm pools, and rollout surge; add secondary CIDRs/new pod subnets or supported prefix delegation, which needs contiguous /28 blocks |
+| Second EC2 ENI is unreachable despite correct AWS rules | Check Linux `rp_filter`, source-based `ip rule`/route tables, and the return interface/subnet gateway; TGW Appliance Mode does not fix host routing |
+| Outbound calls fail only at high concurrency | Check NAT `ErrorPortAllocation` and packet drops, connection reuse, destination concentration, and downstream throttling; gateway bandwidth and connection limits are different constraints |
 
 Use VPC Flow Logs to identify accepted/rejected flows and Reachability Analyzer to test supported network paths; neither replaces application, DNS, or target-health checks.
 
 - **Q: Why does an assumed IAM role not fix a network timeout?** **A:** Authorization and reachability are independent. Verify DNS/routes/security controls and target health first; use the service's authorization response to diagnose permissions.
+
+### RDS Proxy reconnects slowly after failover
+
+- **Check:** confirm the app uses the **proxy endpoint**, not a cached database-instance address. Inspect actual DNS answers, runtime/OS DNS caches, connection-pool behavior, proxy target health, and database failover events.
+- **Decision:** use bounded connection timeouts and reconnect/backoff; tune DNS caching to the service and runtime rather than copying a universal 1-5 second TTL. RDS Proxy can reduce disruption but does not preserve every transaction.
+- **Failure:** replaying a write after a lost connection can duplicate an operation whose commit succeeded. Reconcile unknown outcomes and use business idempotency.
+- **Prove:** trigger a controlled failover under load; measure reconnection and errors, verify endpoint use, and test ambiguous transaction outcomes.
+- **Q: Is a 60-second outage proof that DNS is the cause?** **A:** No. Correlate DNS, pool, proxy, and database evidence; neither the duration nor a proxy's presence proves the root cause.
+
+### CloudFront viewer IP and edge protection
+
+- CloudFront appends its observed viewer IP to any existing `X-Forwarded-For`; user-supplied earlier entries are not trustworthy. Configure right-to-left parsing for the known proxy chain, or forward CloudFront-generated `CloudFront-Viewer-Address` through an origin request policy.
+- Restrict public ALB origins with the CloudFront origin-facing prefix list plus an origin secret-header check; neither arbitrary forwarded headers nor the prefix list alone authenticates your distribution. Use supported private origins where appropriate.
+- Apply WAF rate-based/bot rules at CloudFront to reduce malicious requests reaching the ALB. Shield Advanced cost protection has eligibility and claim conditions; it is not an unconditional refund for every traffic spike.
+- **Prove:** spoof a forwarded IP, call the ALB directly, and test the actual edge rate rule. Verify client-IP logs/limits cannot be bypassed and healthy users still succeed.
+- **Q: Which NACL ports allow an HTTPS response?** **A:** Inbound 443 for the server request, outbound to the client's ephemeral port for the response; verify actual client/service ranges rather than assuming one OS default.
 
 ## 3. AWS private SaaS access
 

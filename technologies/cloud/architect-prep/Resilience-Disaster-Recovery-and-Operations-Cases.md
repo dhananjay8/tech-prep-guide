@@ -115,3 +115,15 @@
 - **Azure:** use Azure Monitor and Log Analytics for scoped metrics, logs, alerts, and dashboards; Application Insights and OpenTelemetry provide application/dependency tracing. Export Azure Activity Log for required control-plane audit retention; it is not application data-plane logging.
 - Propagate trace context where supported and use stable business IDs across asynchronous retries. Decide retention, access, ingestion cost, alert ownership, and an actionable runbook.
 - **Q: Why can a healthy platform dashboard hide an outage?** **A:** Platform availability is not the application's end-to-end SLO. Measure the actual user journey and its dependencies.
+
+### Distributed tracing across services and queues
+
+- **Path:** ingress extracts valid incoming trace context or starts a trace -> each service creates spans for work and dependencies -> producer injects context into message headers -> consumer extracts it and creates a processing span -> collector exports telemetry to the chosen backend.
+- Use standard W3C `traceparent`/`tracestate` propagation where supported. Trace ID correlates a trace; each operation has its own span ID and parent or link. Keep a separate durable business/job ID across retries and independent traces.
+- For delayed, batched, fan-out, or retried messages, preserve relevant message context and use span links when one parent cannot represent the relationship. Include attempt and message IDs in structured logs; handle duplicates independently with idempotency.
+- Correlate logs with trace/span IDs and use bounded, low-cardinality metric labels. A trace ID is not a metric dimension: one label per request makes metrics expensive and hard to aggregate.
+- **Baggage** propagates selected key/value context but is not automatically a span attribute. Allowlist and validate values, enforce size limits, strip unneeded entries at trust boundaries, and never put credentials or unapproved personal data in it. Incoming baggage is untrusted and must not drive authorization.
+- **Collection:** an agent/sidecar or node collector can batch and export asynchronously; a gateway collector can centralize processing. Direct SDK export is simpler for small deployments. Sidecars add per-workload overhead; shared collectors add a shared failure and scaling domain.
+- **Failure:** collector queues can fill and sampled or dropped spans leave incomplete traces. Set bounded memory/queues, retry limits, backpressure/drop policy, sampling, health monitoring, and sensitive-data redaction; never block critical requests indefinitely to export telemetry.
+- **Prove:** trace one request across a queue and retry; confirm log correlation, spans/links, sampling visibility, absence of secrets, collector failure behavior, and acceptable telemetry overhead and cost.
+- **Q: Does one trace ID guarantee a complete request history?** **A:** No. Context can be lost, spans sampled or dropped, and retries may form separate linked traces; use business IDs and delivery metrics too.

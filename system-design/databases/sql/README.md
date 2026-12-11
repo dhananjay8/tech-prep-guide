@@ -2,6 +2,10 @@
 
 Structured list of common SQL interview problems with local solutions.
 
+## Study Plan
+
+- [LeetCode SQL 50 solutions](./leetcode-50/README.md) — 50 individual MySQL 8 queries in study-plan order.
+
 ## Problem Index
 
 | # | Problem | LeetCode | Local Solution | Pattern Focus |
