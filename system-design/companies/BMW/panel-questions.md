@@ -96,3 +96,13 @@ Tips for phrasing (signal intent, not interrogation):
 - "I’m trying to understand where I can remove friction fastest — could you share …"
 - "To calibrate expectations for the first 90 days, how do you currently …"
 - "What would ‘one small feature shipped end-to-end’ look like here in week 6–8?"
+
+---
+
+## 7. Resilience Program — Confirm Applicability Before Probing
+
+1. "The June 2024 ConnectedDrive account describes monthly Cloud ITEEs. Does this team's platform participate in a similar program, or is that owned separately?"
+2. "Which business-level SLIs establish recovery after AZ loss: successful delivery, backlog age, usable storage, or something else?"
+3. "How are reconstructible caches distinguished from authoritative state, and are cold-cache load and failback included in recovery tests?"
+4. "Who approves experiment blast radius and stop criteria, and how do service teams retain ownership of remediation?"
+5. "How do you verify a split-brain repair during both isolation and partition healing, rather than only testing replacement nodes?"

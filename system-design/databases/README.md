@@ -1,6 +1,6 @@
 # Databases
 
-- [SQL interview exercises](./sql/README.md)
+- [SQL database notes and interview exercises](./sql/README.md)
 - Elasticsearch:
   - [Architecture and data modeling](./elasticsearch/01-Architecture-and-Data-Modeling.md)
   - [Write lifecycle and consistency](./elasticsearch/02-Write-Lifecycle-and-Consistency.md)

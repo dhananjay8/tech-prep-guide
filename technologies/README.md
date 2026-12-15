@@ -6,7 +6,7 @@ cloud, DevOps, Kubernetes, Python, and testing.
 ## DevOps
 
 - [DevOps Topic Notes](./devops/README.md)
-- [DevOps Case Studies & Scenario Questions](./devops/DevOps-Case-Studies-and-Scenario-Questions.md)
+- [DevOps Interview Sheet](./devops/09-interview-qa.md)
 - [DevOps Year Plan](./devops/study-plan.md)
 
 ## AWS

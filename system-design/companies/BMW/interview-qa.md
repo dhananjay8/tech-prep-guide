@@ -1,6 +1,8 @@
 # BMW Datahub — Interview Q&A (Platform Architecture + Role Stack)
 
-Section 1 is grounded in BMW/AWS's published material (see `README.md` → Sources). Section 2 is standard staff-level technical depth for the exact JD stack — use it to rehearse, not to claim BMW-specific internals you haven't verified in the actual interview.
+Cloud Data Hub questions concern published platform descriptions. Role-stack
+answers are proposed engineering choices, not confirmed BMW application
+internals. ConnectedDrive chaos engineering is a separate platform case.
 
 ---
 
@@ -130,7 +132,7 @@ A: Enable ECR image scanning on push, pin base image versions (not `latest`), ru
 ### Testing Strategy (Jest, Cypress)
 
 **Q36. You're asked to "define the testing strategy for the team" — what's your first move?**
-A: Map the critical user journeys (dataset creation, access request/approval, provider onboarding) and the failure cost of each, then size test investment accordingly: heavy Jest unit tests on business/validation logic, Jest + Supertest integration tests against a real ephemeral Postgres for the API layer, and a small, curated set of Cypress E2E tests for the handful of journeys that must never break — not a blanket "test everything equally" rule. (See the [testing framework](../../../technologies/testing/Testing-Frameworks.md).)
+A: Map the critical user journeys (dataset creation, access request/approval, provider onboarding) and the failure cost of each, then size test investment accordingly: heavy Jest unit tests on business/validation logic, Jest + Supertest integration tests against a real ephemeral Postgres for the API layer, and a small, curated set of Cypress E2E tests for the highest-risk journeys — not a blanket "test everything equally" rule.
 
 **Q37. How do you keep Cypress E2E tests from becoming the team's biggest CI bottleneck?**
 A: Keep the E2E suite small and curated (critical paths only), run it against a stable staging environment rather than spinning up the whole stack per PR, parallelize/shard runs, and push anything that doesn't need a real browser down into Jest/component tests instead.
@@ -237,3 +239,16 @@ A: Pre-created role trusts, explicit allow-lists of target accounts, and dry-run
 
 **Q58. How do you align portal releases with upstream platform changes?**
 A: Maintain an integration calendar with platform teams, ADRs for breaking decisions, and pre-production validation environments; feature flags for safe rollout.
+
+---
+
+## 6. ConnectedDrive Chaos Engineering — Staff-Level Questions
+
+- **Q: What did BMW's first Cloud ITEE reveal?** **A:** The June 2024 account describes FIS simulating an AZ power interruption against a three-AZ, self-managed EC2/EBS MQTT cluster. Recovery formed a second cluster; vehicles connected to either, making some messages undeliverable. Operations mitigated before customer impact. Multi-AZ infrastructure did not guarantee coherent application state.
+- **Q: How would you prevent the MQTT split-brain from recurring?** **A:** Verify the broker's actual membership and partition-recovery mechanisms; test safe authority/fencing, routing, session recovery and partition healing. Do not invent BMW's broker product or fix. MQTT QoS alone cannot connect isolated clusters or guarantee business-level exactly-once effects.
+- **Q: Why did healthy replacement EKS nodes not restore full performance?** **A:** The application still depended on EBS cache volumes in the failed AZ. Replacement nodes in another AZ could not attach those volumes. The reported 15-20-minute degradation ended as new volumes were used and cache repopulated; it was not a measured complete customer outage.
+- **Q: Does WaitForFirstConsumer solve this outage?** **A:** It aligns new volume provisioning with Pod placement. It does not migrate an existing zonal volume. Disposable caches can be rebuilt; durable data requires replicated state or tested restore, with explicit consistency, RPO and RTO.
+- **Q: What makes a production chaos experiment safe?** **A:** An authorized, bounded blast radius, explicit hypothesis, service SLIs, tested stop alarms, operational coverage and recovery plan. Progress from smaller experiments; stopping FIS actions does not automatically undo every state change.
+- **Q: How do you prove recovery rather than just rescheduling?** **A:** Validate message delivery, cluster membership, reconnect rate, duplicates, backlog drain, storage access, cache warm-up and user-facing latency. Observe failure, healing and failback; node count and shallow health checks are insufficient.
+- **Q: How did BMW scale the practice?** **A:** It moved exercises from annual to monthly and integrated chaos tooling into the developer platform, combining leadership-supported central coordination, shared FIS tooling and mentoring with teams owning their experiments and fixes.
+- **Q: How should you use the article's numbers in an interview?** **A:** Attribute them to June 2024: over 22 million vehicles, over 1,100 services, 12 billion service requests and 165 TB daily, and 99.95% reported reliability. Keep MQTT message counts and later article metrics separate; the article does not define an SLA or current fleet size.

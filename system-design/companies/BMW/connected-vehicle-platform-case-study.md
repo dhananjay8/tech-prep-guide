@@ -1,9 +1,10 @@
-# BMW Connected Vehicle Platform: A Simple Case Study
+# BMW Connected Vehicle Platform: Delivery, Capacity & Resilience
 
-This guide connects three AWS stories about BMW Connected Company's
-connected-vehicle platform: modernizing its software delivery system,
-improving how Kubernetes obtains compute capacity, and migrating workloads
-from x86 CPUs to AWS Graviton (Arm).
+The Connected Vehicle platform has four distinct engineering concerns:
+modernizing its software delivery system, improving how Kubernetes obtains
+compute capacity, and migrating workloads
+from x86 CPUs to AWS Graviton (Arm), plus validating recovery through
+controlled production chaos experiments.
 
 > **Scope note:** BMW's Connected Vehicle platform is a different platform
 > from BMW's enterprise Cloud Data Hub (CDH). The lessons here are useful
@@ -36,13 +37,14 @@ modernization began in 2020, and the Graviton migration began in 2024.
 Karpenter and Graviton are later platform improvements, not one initial
 cloud migration.
 
-The three stories address different layers of that problem:
+The four stories address different layers of that problem:
 
 | Layer | Change |
 | --- | --- |
 | Delivery | On-demand GitHub Actions runners |
 | Capacity | Karpenter provisions nodes for pending Pods |
 | Architecture | Arm-based Graviton alongside x86 |
+| Resilience | Cloud IT Emergency Exercises validate failure and recovery |
 
 These are complementary improvements, not one feature. Faster pipelines
 help teams release; better node provisioning helps workloads get capacity;
@@ -66,7 +68,7 @@ ways to change or undo a rollout.
 
 ## 1. Modernizing the Build and Deployment Platform
 
-Primary source: [AWS's CI/CD modernization article](https://aws.amazon.com/blogs/migration-and-modernization/an-engine-of-efficiency-bmw-groups-ci-cd-modernization-journey-with-aws/).
+BMW's CI/CD modernization account describes the following evolution.
 
 ### The problem
 
@@ -228,7 +230,7 @@ groups.
 
 ## 2. Scaling Kubernetes Nodes with Karpenter
 
-Primary source: [AWS's BMW Karpenter migration article](https://aws.amazon.com/blogs/industries/transforming-the-bmw-connected-vehicle-backend-with-karpenter/).
+BMW's Karpenter migration account describes the following capacity changes.
 
 ### First: what is a Kubernetes node?
 
@@ -377,7 +379,7 @@ workload characteristics.
 
 ## 3. Moving Workloads to AWS Graviton
 
-Primary source: [AWS's Graviton migration article](https://aws.amazon.com/blogs/architecture/how-bmw-group-accelerated-connected-vehicle-workloads-on-aws-graviton/).
+BMW's Graviton migration account describes the following architecture changes.
 
 ### What does "move from x86 to Arm" mean?
 
@@ -485,9 +487,159 @@ baselines, time periods, and scopes differ and could overlap. The article
 describes Graviton as the default compute path; more than 65% is its
 reported production adoption level at publication time.
 
-## How the Three Improvements Fit Together
+## 4. Chaos Engineering: Validate Recovery, Not Just Redundancy
 
-This diagram combines the ideas from the three articles. It is a
+AWS's **Engineering Resilient Systems: BMW Group's Chaos Engineering
+Journey and Insights**, published **26 June 2024**, reports the following
+ConnectedDrive experiments. They concern the connected-vehicle platform,
+not proof of Cloud Data Hub's architecture or the Datahub role's remit.
+
+### Reported operating context
+
+| June 2024 snapshot | Meaning and limit |
+| --- | --- |
+| Migration completed in May 2023 | A milestone for ConnectedDrive, not the date of every later platform improvement |
+| Over 22 million connected vehicles | Historical fleet size; do not substitute the later Graviton figure |
+| Over 1,100 microservices | Historical service count, separate from later articles' totals |
+| 12 billion service requests and 165 TB processed daily | Platform workload; not the later Karpenter article's 145 TB traffic measure |
+| 99.95% reported reliability | The article does not define the SLI, window, or contractual SLA |
+| Over 12 billion MQTT messages daily | Broker workload; messages and service requests are not interchangeable counters |
+| Over 35,000 daily ephemeral CI/CD runners | Developer-platform activity, not the later article's builds/deployments count |
+
+Twelve billion events per day averages about **139,000 events/second**.
+That does not establish peak rate, concurrency, per-vehicle traffic, or
+capacity during an AZ loss. Size against measured peaks and reconnect
+storms, not a daily average.
+
+### Path: Cloud IT Emergency Exercise
+
+BMW adapted its on-premises IT Emergency Exercises into **Cloud ITEEs**:
+centrally coordinated, large-scale chaos experiments in production using
+**AWS Fault Injection Service (FIS)**. Enablement sessions and workshops
+preceded the first exercise; smaller pre-production broker experiments
+built confidence before expanding the blast radius.
+
+```text
+Preparation and hypothesis
+  -> FIS AZ Availability: Power Interruption scenario
+  -> selected resources in one AZ become unavailable
+  -> surviving infrastructure and application recovery execute
+  -> operations observes delivery, connectivity and recovery
+  -> mitigate, repair the defect, and repeat the experiment
+```
+
+FIS is the experiment control plane, not a vehicle-message hop. The
+scenario approximates a defined failure using supported actions; it does
+not prove resilience to every form of AZ outage, regional failure, or
+control-plane unavailability.
+
+### Experiment A: MQTT broker split-brain
+
+- **Normal path:** vehicles connect to a self-managed MQTT broker cluster
+  on EC2 with EBS storage, distributed across three AZs. MQTT carries
+  publish/subscribe messages for vehicle connectivity and telemetry.
+- **Hypothesis tested:** losing one AZ should allow the cluster to
+  recover automatically by starting nodes in surviving AZs.
+- **Observed failure:** recovery created a second broker cluster.
+  Vehicles connected to either cluster, and some messages became
+  undeliverable. Infrastructure replacement did not preserve one coherent
+  application-level messaging system.
+- **Reported response:** operations closely observed the exercise and
+  mitigated the issue before customers were impacted. The account does
+  not disclose the broker product, exact bug fix, quorum algorithm, or
+  quantified message loss.
+- **Design lesson:** test membership, partition healing, session state,
+  routing and delivery semantics together. Three-AZ placement alone
+  does not establish split-brain safety.
+
+**Staff-level follow-up: what would you change?** Verify the broker's
+supported membership and recovery rules before proposing a fix. A
+quorum-based system may require quorum preservation and fencing; other
+brokers use different coordination mechanisms. Prevent isolated or
+newly formed clusters from serving as authoritative peers until recovery
+is safe. MQTT QoS cannot bridge two disconnected clusters or supply
+end-to-end business exactly-once processing.
+
+**Prove the repair:** inject the failure again; verify one intended
+logical cluster, cross-broker message delivery, reconnect success,
+session recovery, duplicate handling, undelivered-message rate and
+backlog drain. Include partition healing and AZ return, not just node
+replacement. These are proposed validation criteria, not reported BMW
+results.
+
+### Experiment B: EKS recovery meets AZ-bound EBS cache
+
+- **Normal path:** the developer platform used Kubernetes/EKS. The
+  article's typical application-account layout includes PrivateLink
+  ingress, EC2/EKS compute across three AZs, and Aurora in separate private
+  subnets. This is not a complete MQTT architecture diagram.
+- **Observed failure:** new EKS nodes started in another AZ, but the
+  affected application's Pods/configuration still depended on EBS volumes
+  in the unavailable AZ. EBS volumes are AZ-scoped; a replacement node
+  elsewhere cannot attach the original volume directly.
+- **Reported impact:** **15-20 minutes of suboptimal performance** while
+  the application operated without its cache. Pods eventually used new
+  EBS volumes in other AZs and repopulated the cache. This is not a
+  reported 15-20-minute complete customer outage.
+- **Design lesson:** separate disposable cache state from authoritative
+  data. Recovery includes storage access, cache warm-up and dependency
+  load; autoscaling healthy nodes does not complete that process.
+
+**Proposed options, not BMW's documented fix:**
+
+| State requirement | Recovery option | Trade-off |
+| --- | --- | --- |
+| Cache is reconstructible | Fresh volume/cache in a surviving AZ | Cold-cache latency and amplified origin load; bound warm-up concurrency |
+| Data must survive failover | Application-level replication or restore from a tested backup | RPO, consistency, recovery time and fencing must be explicit |
+| Shared cross-AZ storage is appropriate | Evaluate a suitable network-storage service | Different latency, throughput, access modes and failure dependencies |
+| Pod must use its existing zonal PV | Schedule only onto compatible nodes in that AZ | Topology correctness is not AZ-outage availability |
+
+For new PVCs, `WaitForFirstConsumer` coordinates provisioning with Pod
+topology. It **does not move an existing EBS volume to another AZ**.
+Replication/restore or deliberately recreating disposable state is a
+separate recovery workflow.
+
+**Prove the repair:** measure time to usable storage, ready endpoints,
+cache hit-rate recovery, p95/p99 latency, origin/database saturation and
+backlog drain during failure and failback. A successful reschedule is a
+proxy, not the resilience objective.
+
+### Scale the program without centralizing every experiment
+
+BMW moved the exercise cadence from **annual to monthly**, extended
+experiments to other critical systems, and embedded chaos capabilities
+in the ConnectedDrive developer platform.
+
+- **Central ownership:** a leadership-supported framework, shared FIS
+  tooling, cross-team coordination and reusable learning.
+- **Team autonomy:** service owners design relevant experiments and own
+  corrective work; experienced teams mentor newcomers.
+- **Progression:** start small, inspect results and expand only after
+  gaining confidence.
+- **Human outcome:** psychological safety and a learning-oriented
+  culture make defects discussable before an uncontrolled incident.
+
+For an interview, propose an experiment contract: hypothesis, target
+selection, authorized blast radius, steady-state SLIs, abort thresholds,
+on-call coverage, recovery procedure and follow-up owner. Configure FIS
+stop conditions through appropriate CloudWatch alarms and verify their
+delivery/evaluation path. Stopping injection is not a universal rollback:
+terminated resources or changed application state may still need recovery.
+The article does not publish BMW's exact stop alarms or numerical gates.
+
+### A compact staff-level answer
+
+> BMW's 2024 Cloud ITEEs showed two gaps that multi-AZ deployment alone
+> could not prevent: MQTT recovery formed two clusters, and replacement
+> EKS capacity could not immediately recover an AZ-bound EBS cache.
+> I would validate application membership and delivery semantics as well
+> as storage topology, warm-up load and user-facing recovery. The
+> organizational design matters too: central guardrails and shared
+> tooling, with service teams owning experiments and remediation.
+
+## How the Improvements Fit Together
+
+This diagram combines the delivery, capacity and architecture ideas. It is a
 conceptual view, not a claim that the articles publish this exact
 end-to-end architecture:
 
@@ -525,6 +677,8 @@ The main principle is to make each layer support the next one:
   rollout or failure.
 - Applications need tests and observability that compare the two
   architectures using real service-level outcomes.
+- Chaos exercises validate that those layers recover together: compute,
+  storage, message delivery and the operational response.
 
 ## Example: A Service Fails After Opting Into Arm
 
@@ -612,7 +766,7 @@ evolve as scale exposes new bottlenecks.
 
 ## A 90-Second Interview Summary
 
-> BMW Connected Company's AWS stories describe three related platform
+> BMW Connected Company's AWS stories describe four related platform
 > improvements. Its CI/CD platform evolved from Jenkins on premises to
 > elastic GitHub Actions runners, pre-warmed EC2 capacity, dependency
 > caching, and later integration with the EKS-based Orbit platform. In
@@ -620,19 +774,7 @@ evolve as scale exposes new bottlenecks.
 > Terraform, feature-gated rollout, workload-specific node policies,
 > monitoring, and a defined rollback path. BMW also built multi-architecture
 > images and opt-in Graviton node pools so teams could validate Arm
-> gradually while retaining x86. The key lesson is not "use one AWS
+> gradually while retaining x86. Cloud ITEEs separately exposed MQTT
+> split-brain and AZ-bound cache recovery gaps. The key lesson is not "use one AWS
 > service"; it is to evolve the platform incrementally, measure each
 > workload, and keep a tested recovery path.
-
-## Sources
-
-The facts and reported metrics above are drawn from these AWS articles.
-Explanations, analogies, and the combined diagram are simplified
-interpretations for interview preparation.
-
-1. AWS Architecture Blog: [How BMW Group accelerated connected vehicle
-   workloads on AWS Graviton](https://aws.amazon.com/blogs/architecture/how-bmw-group-accelerated-connected-vehicle-workloads-on-aws-graviton/)
-2. AWS for Industries: [Transforming the BMW Connected Vehicle Backend
-   with Karpenter](https://aws.amazon.com/blogs/industries/transforming-the-bmw-connected-vehicle-backend-with-karpenter/)
-3. AWS Migration & Modernization: [An Engine of Efficiency: BMW Group's
-   CI/CD Modernization Journey with AWS](https://aws.amazon.com/blogs/migration-and-modernization/an-engine-of-efficiency-bmw-groups-ci-cd-modernization-journey-with-aws/)

@@ -729,7 +729,34 @@ When to choose Batch vs DIY on EKS:
 
 ---
 
-## 16. VPC Lattice for Service-to-Service
+## 16. EKS with Spot Instances at Scale (Streaming/Media Pattern)
+
+A common large-scale streaming-platform pattern: run stateless transcoding
+and API workers on EKS node groups mixing Spot and On-Demand capacity to
+cut compute cost significantly while keeping the service resilient to
+2-minute Spot interruption notices.
+
+Key pieces:
+- **Multiple node groups**: a small On-Demand group for baseline/critical
+  pods, a larger Spot group (diversified across several instance types and
+  AZs) for horizontally scalable stateless workers.
+- **Node Termination Handler** (or Karpenter's native interruption handling):
+  cordons and drains a Spot node before AWS reclaims it, giving the
+  scheduler time to reschedule pods elsewhere.
+- **Diversify instance types** in the Spot group so a single capacity-pool
+  shortage doesn't take out the whole group at once.
+- **PodDisruptionBudgets and multiple replicas** so Spot churn never drops a
+  service below its minimum healthy count.
+- Keep anything stateful (databases, leader-elected singletons) off Spot
+  node groups entirely.
+
+This is the same resilience pattern as any Spot workload — it works because
+the workload is stateless, horizontally scaled, and interruption-aware, not
+because EKS does anything Spot-specific on its own.
+
+---
+
+## 17. VPC Lattice for Service-to-Service
 
 VPC Lattice provides application-layer service networking across accounts/VPCs with built-in routing and IAM auth.
 
@@ -744,7 +771,7 @@ Quick pick:
 
 ---
 
-## 17. Lambda Implementation Details and Common Interview Q&A
+## 18. Lambda Implementation Details and Common Interview Q&A
 
 ### Lambda Layers
 
@@ -866,3 +893,29 @@ Benefits:
 - Configure a Lambda event source mapping with appropriate batch size and parallelization factor.
 - Process records idempotently, handle partial batch failures, and route failures to a DLQ.
 - Store results in DynamoDB/S3 and use CloudWatch metrics to monitor lag.
+
+---
+
+## 19. Hexagonal Architecture (Ports and Adapters) on AWS
+
+Hexagonal architecture keeps business logic in the center, isolated from
+infrastructure, by defining **ports** (interfaces the core depends on) and
+**adapters** (concrete implementations that plug into those ports). This is
+a software design pattern, not an AWS service, but it maps cleanly onto
+managed AWS components:
+
+- **Core domain logic**: plain code with no AWS SDK imports — runs the same
+  on a laptop, in a test, or inside Lambda/ECS.
+- **Inbound adapters** (driving side): API Gateway + Lambda, an SQS
+  consumer, or an ECS HTTP handler — each translates an external trigger
+  into a call on the core's port interface.
+- **Outbound adapters** (driven side): a repository port implemented with
+  DynamoDB, S3, or RDS; a notification port implemented with SNS; a cache
+  port implemented with ElastiCache.
+
+**Why it matters for interviews**: it's how you justify swapping Lambda for
+ECS, or DynamoDB for Postgres, later without touching business logic — the
+core only knows the port interface, never the AWS SDK client. This also
+makes local testing possible without hitting real AWS services: substitute
+an in-memory adapter for the port during unit tests, and only exercise the
+real AWS adapter in integration tests.

@@ -8,7 +8,9 @@
 | **Logs** | What happened? | Discrete events | ELK/EFK, Loki, Graylog, Splunk |
 | **Traces** | Where did the request go? | Spans across services | Jaeger, Zipkin, Tempo, AWS X-Ray |
 
-Correlate all three with a **trace_id** propagated in logs/metrics.
+Correlate logs and traces with trace/span IDs; use exemplars to associate
+sampled traces with metrics. Never use request/trace IDs as unbounded
+time-series labels.
 
 ---
 
@@ -16,18 +18,24 @@ Correlate all three with a **trace_id** propagated in logs/metrics.
 
 ### Prometheus data flow (text sequence)
 
-App exposes `/metrics` → Prometheus scrapes (pull, default 15s) → stores in TSDB → PromQL queries → Grafana dashboards + Alertmanager rules → Slack/PagerDuty.
+App exposes `/metrics` → Prometheus scrapes → TSDB → PromQL/rule evaluation
+→ Grafana dashboards; firing alerts → Alertmanager routing → on-call.
+Scrape interval is configurable: upstream Prometheus defaults to 1 minute,
+while many deployments configure 15 seconds.
 
-**Pull vs push**: Prometheus pulls (service discovery, easy dev, detects down targets); exceptions are short-lived jobs which **push** to Pushgateway. Datadog/StatsD are push-based.
+**Pull vs push**: pulling integrates discovery and target-health detection.
+Pushgateway is useful for selected short-lived service-level batch jobs,
+not every ephemeral workload; explicitly delete stale series. Agent/OTLP
+push pipelines need backpressure, delivery and loss monitoring.
 
 ### Prometheus Metric Types (Histogram vs Summary is a classic trap)
 
 | Type | Behavior | PromQL Usage | Key Interview Nuance |
 | --- | --- | --- | --- |
-| **Counter** | Monotonically increasing (resets to 0 on restart) | `rate(http_requests_total[5m])`, `increase()` | Never alert on raw counter value; always take `rate()` |
+| **Counter** | Monotonically increasing (may reset on restart) | `rate(http_requests_total[5m])`, `increase()` | Apply rate before aggregating to preserve reset detection; alert on rates/changes when those express the symptom |
 | **Gauge** | Goes up and down (current snapshot) | `node_memory_Active_bytes`, `queue_depth` | Use `avg_over_time()`, `max_over_time()` |
-| **Histogram** | Samples observations into configurable cumulative buckets (`_bucket{le="0.1"}`, `_sum`, `_count`) | `histogram_quantile(0.99, sum by (le) (rate(req_duration_bucket[5m])))` | **Aggregatable across pods/instances** — always prefer Histogram in distributed systems |
-| **Summary** | Computes streaming φ-quantiles (`quantile="0.99"`) **client-side** inside the app | Direct metric read | **CANNOT be averaged or aggregated across pods** (averaging p99s of 10 pods is mathematically invalid) |
+| **Classic histogram** | Observations in cumulative buckets, plus sum/count | `histogram_quantile(0.99, sum by (service, le) (rate(req_duration_bucket[5m])))` | Compatible buckets aggregate across Pods; choose boundaries around SLO thresholds and understand interpolation error |
+| **Summary** | Optional client-computed quantiles, plus sum/count | Read configured quantile directly | Quantiles cannot be averaged into a fleet percentile; sum/count can be aggregated for count and mean |
 
 ### Golden Signals / USE / RED (favorite follow-up)
 
@@ -46,13 +54,22 @@ groups:
   - name: app-alerts
     rules:
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.05
+        expr: |
+          sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+          /
+          sum by (service) (rate(http_requests_total[5m]))
+          > 0.05
         for: 5m                       # sustained, avoids flapping
         labels: { severity: critical }
         annotations:
           summary: "Error rate >5% for 5m"
-          runbook: "https://wiki.internal/runbooks/high-error-rate"
+          runbook_id: "high-error-rate"
 ```
+
+This is a simple illustrative threshold, not an SLO policy. Define eligible
+requests and errors, expose zero-valued error series, and handle absent
+telemetry/zero traffic separately. Label-wise division without aggregation
+can produce empty or incorrect results.
 
 ---
 
@@ -94,10 +111,13 @@ App (OTel SDK/agent) → spans → Collector (OTLP) → backend (Jaeger/Tempo/X-
 | **Trace** | Tree of spans sharing a `trace_id` | Links services hop-by-hop |
 | **Context propagation** | `traceparent`/`tracestate` headers (W3C) or B3 | No propagation = orphaned spans |
 | **Sampling** | Head (decide at start, cheap) vs tail (decide after, keeps errors) | 100% head sampling at scale = storage meltdown |
-| **Exemplars** | Metrics carrying a trace_id sample | Jump from p99 spike → the exact slow trace |
+| **Exemplars** | A metric observation associated with sampled trace context | Navigate to a representative trace, not necessarily the exact p99 request |
 | **Collector** | Receive → process (batch/filter/sample) → export | Run as agent DaemonSet or central gateway |
 
-When traces pay off: multi-hop request paths, tail-latency RCA, dependency mapping. When they don't: single-service apps — logs+metrics suffice.
+Tracing helps multi-hop latency and dependency analysis, including slow
+database work inside one service. Head sampling can miss rare failures;
+tail sampling needs bounded buffers and consistent trace routing. Monitor
+Collector queue depth, rejected spans, export failures and telemetry loss.
 
 ---
 
@@ -124,13 +144,17 @@ When traces pay off: multi-hop request paths, tail-latency RCA, dependency mappi
 
 | Term | What | Example |
 | ------ | ------ | --------- |
-| **SLI** | Measured indicator | 99.5% of requests < 200ms; availability = good/bad events |
+| **SLI** | Measured indicator | Latency = good eligible requests / eligible requests; availability = successful eligible requests / eligible requests |
 | **SLO** | Internal target for the SLI | 99.9% monthly availability |
 | **SLA** | Contract w/ consequences | 99.95% or service credits |
 
 Availability math (monthly, 30d = 43,200 min): 99.9% → **43.2 min** budget · 99.95% → 21.6 min · 99.99% → **4.32 min**.
 
-**Error budget**: `budget = downtime allowed by SLO`. Unused budget → ship faster, take risks. Exhausted budget → freeze risky deploys, prioritize reliability. It converts "fast vs stable" from an argument into arithmetic.
+**Error budget:** `(1 - SLO) × eligible events` for event-based SLIs.
+The minute equivalents above apply only to a time-based availability SLI.
+For 10 million eligible requests at 99.9%, the budget is 10,000 bad
+requests. Define release restrictions with owners and exceptions; unused
+budget is not permission to ignore known data/security risks.
 
 ### Multi-Window, Multi-Burn-Rate Alerting (Google SRE Standard)
 
@@ -143,9 +167,17 @@ Why simple threshold alerts (`5xx > 0.1% for 5m`) fail: either they page on brie
 | --- | --- | --- | --- | --- | --- |
 | **Page (Fast burn)** | 2% in 1 hour | `1h` | `5m` | **14.4×** (`error_rate > 1.44%`) | Wake on-call immediately |
 | **Page (Medium burn)** | 5% in 6 hours | `6h` | `30m` | **6×** (`error_rate > 0.6%`) | Wake on-call |
-| **Ticket (Slow burn)** | 10% in 3 days | `3d` | `6h` | **1×** (`error_rate > 0.1%`) | Create Jira/Slack ticket in business hours |
+| **Ticket (Slow burn)** | 10% in 3 days | `3d` | `6h` | **1×** (`error_rate > 0.1%`) | Create a tracked reliability ticket |
 
 ---
+
+Burn rate is `observed bad-event ratio / (1 - SLO)`. The burn factors
+depend on the budget window and chosen consumption fraction, not on the
+SLO percentage; the corresponding error-ratio thresholds do depend on SLO.
+For a 30-day window, `14.4 × 1 hour / 720 hours = 2%`.
+Adapt windows for low traffic, seasonality and detection cost, and test
+both alert firing and recovery. Native histograms use different query
+shapes from classic `_bucket` histograms.
 
 ## 7. Troubleshooting Playbooks
 
@@ -163,7 +195,7 @@ Why simple threshold alerts (`5xx > 0.1% for 5m`) fail: either they page on brie
 | | Prometheus | Datadog | CloudWatch |
 | --- | ----------- | --------- | ------------ |
 | Model | Pull, self-hosted OSS | SaaS agent-based | AWS-native service |
-| Cost | Infra + ops effort | $$$ at scale | Metered, cheap within AWS |
+| Cost | Storage/compute plus operations | Metered by product/usage | Metered ingestion, retention, queries and metrics; model actual volume |
 | K8s fit | Native (ServiceMonitor, kube-state-metrics) | Good | Needs Container Insights |
 | Query | PromQL | App queries | Metrics Insights |
 
@@ -176,4 +208,26 @@ Why simple threshold alerts (`5xx > 0.1% for 5m`) fail: either they page on brie
 - "p99 is where users feel it; the average hides it."
 - "Every page needs an action; otherwise it's a dashboard item."
 - "Error budget = permission to ship fast, paid in reliability."
-- K8s-specific monitoring: see `../Kubernetes/08-observability.md`.
+- "Telemetry must survive the failure it is supposed to explain."
+
+## 9. Hard Gotchas and Failure Drills
+
+| Failure | Distinguishing evidence | Prevention and validation |
+| --- | --- | --- |
+| Dashboards green, users slow | Edge/synthetic latency by cohort, dependency wait, sampling gaps | Instrument full journeys and external vantage points; compare against user impact |
+| No page during outage | SLI measurement, rule evaluation, routing, receiver and escalation state | Test the entire delivery chain and independent heartbeat monitoring |
+| Telemetry backend fails | Collector buffers, drops, export error rate and scrape freshness | Bound buffers, choose loss policy, avoid blocking application work |
+| Cardinality explodes | Active series growth, label values, TSDB memory/churn | Budget bounded labels; put controlled-access detail in logs/traces |
+| Autoscaling hides saturation | Queue wait, CPU throttling, pool usage, downstream limits | Measure headroom at every bottleneck, not just average CPU |
+
+## 10. Quick Reference
+
+| Quantity | Formula or precise distinction |
+| --- | --- |
+| Availability SLI | Good eligible events / all eligible events |
+| Error budget | `(1 - SLO) × eligible events` |
+| Burn rate | Bad-event ratio / allowed bad-event ratio |
+| Budget spent in duration `t` | `burn rate × t / SLO window` |
+| Mean latency | Aggregated histogram/summary sum rate divided by count rate |
+| Fleet p99 | Aggregate compatible histograms; never average Pod p99s |
+| Alert verification | Trigger, route, page, acknowledge and resolve under a controlled drill |

@@ -1,6 +1,14 @@
 # SQL Interview Track
 
-Structured list of common SQL interview problems with local solutions.
+## Database Internals and Interview Notes
+
+- [Fundamentals and relational data modeling](./dbms/01-Fundamentals-and-Relational-Data-Modeling.md)
+- [Storage, indexes and query execution](./dbms/02-Storage-Indexes-and-Query-Execution.md)
+- [Transactions, concurrency and recovery](./dbms/03-Transactions-Concurrency-and-Recovery.md)
+- [Partitioning, sharding and distributed SQL](./dbms/04-Partitioning-Sharding-and-Distributed-SQL.md)
+- [Replication, availability and production operations](./dbms/05-Replication-Availability-and-Production-Operations.md)
+- [Staff-level interview questions](./dbms/06-Staff-Level-Interview-Questions.md)
+- [Cow Book chapter-focused concept summaries](./dbms/07-Cow-Book-Chapter-Summaries.md)
 
 ## Study Plan
 

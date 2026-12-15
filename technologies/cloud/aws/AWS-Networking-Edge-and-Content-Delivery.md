@@ -925,6 +925,25 @@ On-Prem DNS forwarder
 - **Field-level encryption**: encrypt sensitive fields at the edge with a public key; only the origin can decrypt with its private key.
 - **Signed URLs / signed cookies**: time-limited, IP-restricted access to private content.
 
+### CloudFront signed URL vs S3 pre-signed URL
+
+Both grant time-limited access to a private object, but they solve
+different problems:
+
+| | CloudFront signed URL | S3 pre-signed URL |
+|---|---|---|
+| **Where it's enforced** | At the CDN edge, in front of CloudFront | Directly against S3, no CDN involved |
+| **Needs CloudFront in front of the bucket** | Yes | No |
+| **Caching and global edge delivery** | Yes — benefits from CDN caching | No — every request hits S3 directly |
+| **Extra controls available** | Can combine with signed cookies, custom policies (IP range, date range), field-level encryption | Limited to the IAM signer's permissions and expiry |
+| **Typical use case** | Private video/static content served at scale through a CDN | One-off authenticated access to a specific object (upload/download links), no CDN needed |
+
+Rule of thumb: if CloudFront already fronts the content, use CloudFront
+signed URLs/cookies so you get edge caching and policy controls together.
+If clients talk to S3 directly (for example, direct browser upload or a
+short-lived download link with no CDN), a pre-signed URL is simpler and
+avoids standing up a distribution just for one access pattern.
+
 ### CloudFront Functions vs Lambda@Edge
 
 | Feature | CloudFront Functions | Lambda@Edge |

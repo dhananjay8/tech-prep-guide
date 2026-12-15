@@ -1,6 +1,9 @@
 # BMW Datahub — Architect / Tech Lead (AWS & Full-Stack TypeScript) — Interview Prep
 
-Role: **Datahub - Architect / Tech Lead (AWS & Full-Stack TypeScript)**, BMW TechWorks India, Pune (hybrid), 7-12 YOE. Sources used for this prep pack are listed in [Sources](#sources) at the bottom — this is not speculation dressed as fact; anything inferred rather than sourced is explicitly marked **(inference)**.
+Role context: **Datahub - Architect / Tech Lead (AWS & Full-Stack
+TypeScript)**, BMW TechWorks India, Pune (hybrid), 7-12 YOE in the historical
+posting. Confirm the current role's remit; proposed designs below are
+marked **(inference)**.
 
 ---
 
@@ -81,30 +84,30 @@ Practical implication for interview prep: **you are not expected to be the Spark
 
 ## 4. What To Prepare — Mapped Directly to the JD
 
-| JD item | What "deep hands-on for architecture decisions" means here | Where to study |
+| JD item | What "deep hands-on for architecture decisions" means here | Practice target |
 | --- | --- | --- |
-| TypeScript/JS full-stack | Structural typing, generics, discriminated unions, strict-mode flags, monorepo type-sharing between Angular/Node | [TypeScript](../../../technologies/javascript/TypeScript.md) |
-| Node.js/Express | Middleware pipelines, error-handling middleware, async error handling, request lifecycle, security headers | [Express](../../../technologies/javascript/Express.md), [Node.js async and internals](../../../technologies/javascript/Node-Advanced-Async-and-Internals.md) |
-| Angular (Standalone Components, RxJS) | Component architecture without NgModules, RxJS operators for async state, change detection, reactive forms | See companion gap-fill note below |
-| AWS: Lambda, S3, ECS, ECR, IAM, VPC, CloudWatch, Secrets Manager | Container (ECS/Fargate) vs serverless (Lambda) trade-offs, IAM least-privilege roles per service, VPC basics for ECS task networking, Secrets Manager vs env vars, CloudWatch logs/alarms/dashboards | [Compute](../../../technologies/cloud/aws/AWS-Compute-and-Serverless.md), [Security](../../../technologies/cloud/aws/AWS-Security-IAM-and-Governance.md), [Networking](../../../technologies/cloud/aws/AWS-Networking-Edge-and-Content-Delivery.md) |
+| TypeScript/JS full-stack | Structural typing, generics, discriminated unions, strict-mode flags, monorepo type-sharing between Angular/Node | Model API success/error states and validate runtime inputs |
+| Node.js/Express | Middleware pipelines, error-handling middleware, async error handling, request lifecycle, security headers | Trace a request, dependency timeout and error response |
+| Angular (Standalone Components, RxJS) | Component architecture without NgModules, RxJS operators for async state, change detection, reactive forms | Implement loading/error/success states with subscription cleanup |
+| AWS: Lambda, S3, ECS, ECR, IAM, VPC, CloudWatch, Secrets Manager | Container vs serverless trade-offs, scoped roles, task networking, secrets and observability | Defend compute choice and trace DNS, routing, IAM and dependency access separately |
 | PostgreSQL & Drizzle ORM | Schema migrations (Drizzle Kit), typed query builder vs raw SQL trade-offs, connection pooling from Lambda/ECS, transaction patterns | Practice: write a Drizzle schema + migration + typed query for a "dataset" entity |
-| CI/CD: GitHub Actions | Pipeline design (lint → type-check → test → build → deploy), environment promotion, OIDC-based AWS auth from GitHub Actions (no long-lived keys) | [CI/CD](../../../technologies/devops/04-cicd.md), [Production CI/CD and GitOps](../../../technologies/devops/Production-CI-CD-and-GitOps-Deep-Dive.md) |
-| Docker for ECS | Multi-stage builds, image size/security scanning, ECR push, task definitions, Fargate vs EC2 launch type | [Docker](../../../technologies/devops/03-docker.md) |
-| Testing strategy (Jest, Cypress) | **You define it for the team** — pyramid shape for a full-stack TS app, contract tests between Angular/Node, E2E critical-flow selection | [Testing frameworks](../../../technologies/testing/Testing-Frameworks.md) (full taxonomy, strategy framework, TDD/BDD trade-offs) |
-| Secure design (RBAC, JWT, OWASP) | JWT access/refresh token design, RBAC enforcement at API + UI layers, OWASP Top 10 mitigations (injection, broken auth, SSRF, etc.) | [Security](../../../technologies/devops/08-security.md) |
+| CI/CD: GitHub Actions | Pipeline design, immutable artifact promotion, narrowly trusted OIDC roles | Walk through failed canary, compatible rollback and credential separation |
+| Docker for ECS | Multi-stage builds, image scanning, ECR push, task definitions, Fargate vs EC2 | Build a minimal non-root image and verify the deployed digest |
+| Testing strategy (Jest, Cypress) | Risk-based unit, integration, contract and critical-flow E2E coverage | Test failed grants, retries and old/new API compatibility |
+| Secure design (RBAC, JWT, OWASP) | Server-side JWT/RBAC enforcement; UI checks are only UX | Test cross-owner access, token revocation, injection and SSRF boundaries |
 | Nx monorepo (nice-to-have) | Shared types between Angular frontend and Node backend, affected-project builds/tests, module boundaries | Practice: sketch an Nx workspace layout for this exact stack |
-| Leadership/mentoring | Code review standards, how to defend an architecture decision, cross-site (Munich/India) async collaboration | See `panel-questions.md` behavioral section |
+| Leadership/mentoring | Code review standards, architecture decisions, cross-site collaboration | Rehearse an evidence-based disagreement and a real incident follow-up |
 
 ---
 
 ## 5. Step-Wise Prep Roadmap
 
-1. **Week 1 — Platform literacy.** Read this README + `diagrams.md` until you can describe CDH's multi-account/dataset/Data Portal model unprompted, in under 2 minutes, without notes.
-2. **Week 1-2 — Stack depth.** Work through [TypeScript](../../../technologies/javascript/TypeScript.md), [Express](../../../technologies/javascript/Express.md), and the AWS compute/security/networking notes above; for each, be able to give the 1-2 line "first response" opener and defend it under follow-up.
+1. **Week 1 — Platform literacy.** Describe CDH's multi-account/dataset/Data Portal model unprompted in under 2 minutes; distinguish it from ConnectedDrive.
+2. **Week 1-2 — Stack depth.** Rehearse TypeScript contracts, Express lifecycle and AWS compute/security/networking decisions; give a short opener and defend it under follow-up.
 3. **Week 2 — Hands-on micro-build.** Stand up a tiny Express + Drizzle + PostgreSQL API behind a minimal Angular standalone-component page, containerize it, and push a GitHub Actions pipeline that deploys it to ECS Fargate. This single exercise touches almost every mandatory skill at once and gives you real talking points instead of memorized theory.
 4. **Week 2-3 — Testing strategy artifact.** Write a one-page testing strategy doc for your micro-build (what's unit vs integration vs E2E, what blocks a PR vs runs nightly) — this is literally what the JD says you'll own for the team.
 5. **Week 3 — Security pass.** Add JWT auth + RBAC middleware + an OWASP self-review to the micro-build.
-6. **Week 3-4 — Mock system design + leadership rounds.** Use `interview-qa.md` for technical drilling and `panel-questions.md` for both your own cross-questions and behavioral/leadership rehearsal.
+6. **Week 3-4 — Mock system design + leadership rounds.** Drill technical decisions, failed access-grant recovery, resilience and cross-site leadership; prepare questions that confirm the team's actual architecture.
 
 ---
 
@@ -112,7 +115,8 @@ Practical implication for interview prep: **you are not expected to be the Spark
 
 - "BMW’s Cloud Data Hub decentralizes compute to producer/consumer accounts while centralizing storage conventions on S3 + Glue, governed by Lake Formation. The Data Portal is the single UX/API surface that abstracts that multi-account complexity — create datasets, request access, approve grants — and it’s what this role likely owns. I’d run the Portal as an Angular SPA + Express API on ECS, Postgres via Drizzle, with IAM-scoped task roles calling Glue/Lake Formation/S3. Contract-typed DTOs are shared across frontend/backend in a monorepo. CI uses GitHub Actions with OIDC to AWS; tests follow a pyramid: heavy unit + integration on the API and a curated set of Cypress E2E for critical journeys like dataset access approvals."
 
-If probed deeper, pivot to the access-approval sequence (see `diagrams.md` #4) and IAM scoping (task execution vs task role).
+If probed deeper, describe request persistence, authorization, Lake
+Formation grant, reconciliation after partial failure, and task-role scoping.
 
 ---
 
@@ -166,28 +170,25 @@ Benefits: one source of truth for contracts, faster refactors, guardrails via li
 
 ---
 
-## Companion Files
+## 9. ConnectedDrive Resilience — Separate Platform, Transferable Lessons
 
-- [`connected-vehicle-platform-case-study.md`](./connected-vehicle-platform-case-study.md)
-  — Beginner-friendly synthesis of BMW Connected Company's CI/CD, Karpenter,
-  and Graviton stories. This is a separate platform from the enterprise CDH.
-- [`diagrams.md`](./diagrams.md) — Mermaid diagrams: CDH platform architecture (sourced) + a plausible Datahub web-app architecture for this role (inference, clearly labeled) + a user-journey sequence diagram.
-- [`interview-qa.md`](./interview-qa.md) — Grounded CDH/AWS architecture Q&A + role-stack Q&A (Node/Express/Angular/AWS/Postgres/Drizzle/CI-CD/testing/security) + staff-level one-liners.
-- [`panel-questions.md`](./panel-questions.md) — Thoughtful cross-questions to ask a senior panel who built this platform, plus behavioral/leadership prep for the "you build it, you run it" and cross-site leadership angles.
+The June 2024 AWS account **Engineering Resilient Systems: BMW Group's
+Chaos Engineering Journey and Insights** describes production Cloud IT
+Emergency Exercises using FIS.
 
-## Sources
+| Experiment | Reported finding | Interview lesson |
+| --- | --- | --- |
+| MQTT cluster across three AZs | AZ-loss recovery formed a second cluster; some messages were undeliverable | Validate application membership, routing and delivery, not just replacement nodes |
+| EKS developer platform | Replacement nodes could not immediately use the original AZ's EBS cache; 15-20 minutes of degraded performance | Separate compute recovery, storage locality and cache warm-up |
+| Program expansion | Annual exercises became monthly; teams gained self-service tooling | Combine central guardrails with service ownership and tracked remediation |
 
-- AWS Architecture Blog: [How BMW Group accelerated connected vehicle workloads on AWS Graviton](https://aws.amazon.com/blogs/architecture/how-bmw-group-accelerated-connected-vehicle-workloads-on-aws-graviton/)
-- AWS for Industries: [Transforming the BMW Connected Vehicle Backend with Karpenter](https://aws.amazon.com/blogs/industries/transforming-the-bmw-connected-vehicle-backend-with-karpenter/)
-- AWS Migration & Modernization: [An Engine of Efficiency: BMW Group's CI/CD Modernization Journey with AWS](https://aws.amazon.com/blogs/migration-and-modernization/an-engine-of-efficiency-bmw-groups-ci-cd-modernization-journey-with-aws/)
-- AWS for Industries blog: [BMW Cloud Data Hub: A reference implementation of the modern data architecture on AWS](https://aws.amazon.com/blogs/industries/bmw-cloud-data-hub-a-reference-implementation-of-the-modern-data-architecture-on-aws/)
-- AWS Big Data blog: [How AWS Data Lab helped BMW Financial Services design and build a multi-account modern data architecture](https://aws.amazon.com/blogs/big-data/how-aws-data-lab-helped-bmw-financial-services-design-and-build-a-multi-account-modern-data-architecture/)
-- AWS for Industries blog: [Scaling Automated Driving data processing and data management with BMW Group on AWS](https://aws.amazon.com/blogs/industries/scaling-autonomous-driving-data-processing-and-data-management-with-bmw-group-on-aws/)
-- AWS for Industries blog: [BMW Group unlocks insights from petabytes of data with agentic search on AWS](https://aws.amazon.com/blogs/industries/bmw-group-unlocks-insights-from-petabytes-of-data-with-agentic-search-on-aws/)
-- AWS case study: [Unlock the Power of Data using AWS-Based Data Lake | BMW Group](https://aws.amazon.com/solutions/case-studies/bmw-group-case-study/)
-- AWS re:Invent 2019 deck: [Creating a data-driven, cloud-native ecosystem at BMW Group (AUT306)](https://d1.awsstatic.com/events/reinvent/2019/Creating_a_data-driven,_cloud-native_ecosystem_at_BMW_Group_AUT306.pdf)
-- Historical job posting: [Datahub - Architect / Tech Lead (AWS & Full-Stack TypeScript)](https://www.drjobpro.com/india/jobs/datahub-architect-tech-lead-aws-full-stack-typescript-pune-bmw-techworks-MSPK9JNX08MGPOU), BMW TechWorks, Pune — via Dr.Job
-- Historical sibling posting: [Datahub - Backend Developer / Data Engineer](https://www.drjobpro.com/india/jobs/datahub-backend-developer-data-engineer-pune-bmw-techworks-MSPH1SEB08FZPN6), BMW TechWorks, Pune — via Dr.Job
-- Other LinkedIn hiring posts provided additional background on the stack; they are not individually cited here.
+The article reports over 22 million vehicles, over 1,100 services, 12
+billion service requests and 165 TB processed daily, with 99.95%
+reliability. These are June 2024 historical measures, not current totals or
+a defined contractual SLA. Do not mix them with later CI/CD, Karpenter or
+Graviton measurements.
 
-The job postings are historical sources and may no longer represent open roles.
+For a Datahub interview, translate the lesson into **proposed** tests for
+partial access grants, dependency failures, state reconciliation and
+restore. First confirm whether this team participates in the same
+resilience program; ConnectedDrive's runtime is not evidence of CDH's.

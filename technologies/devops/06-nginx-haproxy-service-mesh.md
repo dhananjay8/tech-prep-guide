@@ -1,349 +1,489 @@
-# Nginx, HAProxy, Envoy & Service Mesh — Interview Deep Dive
+# Nginx, HAProxy, Envoy & Service Mesh
 
-## 1. L4 vs L7 Load Balancing & Proxy Fundamentals
+## 1. Proxy and Load-Balancing Mental Model
 
 ```text
-L4 Load Balancer (TCP/UDP — NLB, HAProxy mode tcp, IPVS, MetalLB)
-  Client ──TCP SYN──▶ LB picks backend by 5-tuple hash/round-robin ──▶ Backend Pod
-  (Fastest, packet/connection level, no HTTP parsing, cannot route by URL path/header, sticky HTTP/2 gRPC trap!)
-
-L7 Reverse Proxy / Load Balancer (HTTP/gRPC — Nginx, HAProxy mode http, Envoy, ALB)
-  Client ──TLS + HTTP──▶ Proxy terminates TLS, parses HTTP headers/path/cookies
-                       ──▶ Routes /api → svc-a, /static → S3, enforces rate-limit/WAF/retries
-                       ──▶ Pools keepalive connections to upstream backends
+L4: client TCP/UDP flow -> connection/flow selection -> backend
+L7: client HTTP/gRPC -> TLS termination and protocol parsing -> route -> backend
 ```
 
-| Feature | **Nginx** | **HAProxy** | **Envoy** | **AWS ALB / NLB** |
-| --- | --- | --- | --- | --- |
-| **Origins / Sweet Spot** | Web server (static files) + L7 reverse proxy + K8s Ingress | Pure high-perf L4/L7 load balancer & TCP/HTTP routing | Cloud-native L4/L7 proxy, **xDS dynamic API**, Service Mesh data plane | Managed cloud edge LB (ALB=L7, NLB=L4) |
-| **Config Reload** | `nginx -s reload` starts new workers and lets old workers drain; frequent reloads can leave old workers around when connections are long-lived | Hitless reload (`-sf` socket transfer) + Runtime Socket API for dynamic backend weight/state changes | **Dynamic updates via xDS** for supported configuration, without a process reload | Managed via AWS API / ALB Controller |
-| **Observability** | Basic stub_status (OSS); richer metrics in Nginx Plus or through an exporter | Built-in HTML/CSV stats page; Prometheus exporter is available in current versions when enabled and configured | Histograms, distributed tracing (OpenTelemetry), and L7 gRPC/HTTP stats | CloudWatch metrics + S3 access logs |
-| **gRPC / HTTP/2** | Supported (`grpc_pass`), less dynamic circuit-breaking | Full HTTP/2 + gRPC, ultra-fast ACLs + stick-tables | **Best-in-class gRPC**, outlier detection, circuit breaking, retry budgets, shadowing | ALB supports gRPC target groups |
-| **Choose when** | Serving static assets + reverse proxy + standard K8s Ingress | L4/L7 load balancing, TCP services, and ACL/stick-table rules | Envoy-based proxying or service-mesh data plane; Cilium provides separate eBPF networking/mesh features | Cloud edge termination on AWS |
+L4 does not understand HTTP paths or individual gRPC calls. A long-lived
+HTTP/2 connection can pin many streams to one backend. L7 balancing can
+distribute new requests across upstreams; an established stream still
+needs application-aware draining and reconnection.
 
----
+| Component | Useful capability | Decision and limitation |
+| --- | --- | --- |
+| Nginx | Static content, HTTP proxying, TLS, caching, gRPC proxying | Good when web serving and proxying are both needed; dynamic discovery depends on configuration/version |
+| HAProxy | TCP/HTTP balancing, ACLs, queues, stick-tables, runtime updates | Strong traffic-control primitives; peer synchronization is not a strongly consistent global limiter |
+| Envoy | Dynamic xDS configuration, HTTP/2/gRPC, telemetry, outlier detection | Useful for dynamic service networking; adds configuration and operational complexity |
+| ALB / NLB | Managed HTTP routing / connection-level balancing | Managed operations, but service-specific protocol, timeout and target-health semantics |
 
-## 2. Nginx — Architecture, Directives & Production Tuning
+**Q:** Is L4 balancing broken for gRPC? **A:** No; it balances connections
+as designed. The mismatch is expecting per-RPC balancing on one multiplexed
+connection. Use appropriate L7 proxying or client-side balancing, and test
+long-lived streams, endpoint discovery and connection reuse.
 
-### Event-Driven Architecture (Handling Many Concurrent Connections)
+## 2. Nginx Internals and Configuration
 
-- **Master process** (runs as `root` to bind port 80/443, reads/validates config, spawns/manages workers, never handles user traffic).
-- **Worker processes** (run as unprivileged `nginx` user, typically `worker_processes auto` = 1 per CPU core, pinned via `worker_cpu_affinity`).
-- Each worker is **single-threaded, non-blocking, asynchronous event loop** using Linux **`epoll`**: a single worker handles `worker_connections 10240+` concurrent connections with a few MB of RAM, instead of spawning 1 thread/process per connection.
+- A master process validates configuration and manages workers; workers
+  handle traffic with event loops, using `epoll` on Linux.
+- Root is not required when unprivileged ports or appropriate capabilities
+  are used. Worker count and CPU affinity should match the deployment's CPU
+  allocation, not blindly the host's cores.
+- `worker_connections` includes client and upstream connections.
+  Proxying typically needs at least two sockets per active request path;
+  idle pools, HTTP/2 streams, files and memory change the capacity model.
+- Reload starts new workers while old workers drain. Long-lived connections
+  can retain old workers; inspect reload frequency, memory and drain limits.
+- `sendfile` helps eligible file transfers; TLS and buffering paths vary.
+  An event loop is not a guarantee of fixed memory or unlimited concurrency.
 
-### Essential Production `nginx.conf` Anatomy (Memorize the Gotchas)
+### Socket and file-transfer settings
+
+- `sendfile on` lets the operating system move eligible file data to the
+  network without copying it through the Nginx worker's user-space buffer.
+  It is useful for static-file serving, but may not help every TLS,
+  compression, or proxying path.
+- `tcp_nopush on` can group response headers and the beginning of a file
+  into fewer packets when used with `sendfile`. `tcp_nodelay on` avoids
+  waiting to combine small writes, which can help latency for interactive
+  traffic. They solve different problems; do not enable settings by habit
+  without testing the workload.
+- `multi_accept` changes how workers accept queued connections. It may help
+  in some high-connection-rate workloads, but can also affect fairness.
+  Measure connection rate, CPU and request latency before tuning it.
+- Keep file-descriptor limits, worker count and connection settings aligned
+  with the container's actual CPU and file-descriptor limits. Host-wide
+  capacity is not automatically available to a container.
+
+Illustrative HTTP proxy configuration; provide the referenced certificate
+and key, and size limits/timeouts from measured demand:
 
 ```nginx
 worker_processes auto;
-worker_rlimit_nofile 65535;          # MUST exceed worker_connections * 2 (client + upstream FD!)
-
+worker_rlimit_nofile 65535;
 events {
     worker_connections 16384;
-    use epoll;
-    multi_accept on;
 }
-
 http {
-    sendfile on;                     # zero-copy kernel file transfer (bypasses user-space buffer)
-    tcp_nopush on;                   # send headers + file start in one packet
-    tcp_nodelay on;                  # disable Nagle's algorithm for low-latency small responses
-    keepalive_timeout 65;
-
-    # Rate limiting: 10MB shared memory (~160k IPs), 20 req/sec per client IP
     limit_req_zone $binary_remote_addr zone=api_limit:10m rate=20r/s;
-
     upstream backend_api {
-        least_conn;                  # default is round-robin; least_conn better for variable latency
+        least_conn;
         server 10.0.1.10:8080 max_fails=3 fail_timeout=10s;
         server 10.0.1.11:8080 max_fails=3 fail_timeout=10s;
-        keepalive 64;                # CRITICAL: pool idle keepalive conns to upstream!
+        keepalive 64;
+        keepalive_timeout 30s;
     }
-
     server {
-        listen 443 ssl http2;
+        listen 443 ssl;
         server_name api.example.com;
-
+        ssl_certificate /etc/nginx/tls/site.crt;
+        ssl_certificate_key /etc/nginx/tls/site.key;
         location /api/ {
             limit_req zone=api_limit burst=40 nodelay;
-
+            limit_req_status 429;
             proxy_pass http://backend_api;
-            proxy_http_version 1.1;              # Explicit for compatibility; default changed in Nginx 1.29.7
-            proxy_set_header Connection "";      # REQUIRED to clear "close" header for upstream keepalive
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
             proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;
-
             proxy_connect_timeout 3s;
             proxy_read_timeout 30s;
-            proxy_next_upstream error timeout http_502 http_503; # careful: don't retry non-idempotent POSTs!
+            proxy_next_upstream error timeout http_502 http_503;
         }
     }
 }
 ```
 
-### Top 3 Nginx Interview Traps
+### Hard gotchas
 
-1. **The Upstream Keepalive Trap**: Upstream keepalive needs a reusable connection pool and compatible HTTP settings. Older Nginx versions defaulted to HTTP/1.0; current versions default to HTTP/1.1. Configure `keepalive` in the `upstream` block and, where required, set HTTP/1.1 and clear the `Connection` header in the location.
-2. **The Static DNS Resolution Trap**: A literal hostname in `proxy_pass` is commonly resolved when Nginx loads the configuration, not for every request. If the address can change, use a configured DNS resolver and a variable-based `proxy_pass`, or the `resolve` parameter in a shared-memory `upstream` block on a supported Nginx version. Verify the behavior for the version and DNS setup in use.
-3. **`location` Matching Priority Order**:
-   1. `location = /exact` (exact match — stops immediately, fastest)
-   2. `location ^~ /prefix` (preferential prefix — stops before regex evaluation)
-   3. `location ~ /regex` or `~* /case-insensitive-regex` (evaluated in **file order**, first match wins!)
-   4. `location /prefix` (longest standard prefix match)
+| Trap | Mechanism and correction |
+| --- | --- |
+| Assuming old upstream defaults | Before 1.29.7, HTTP proxying defaulted to HTTP/1.0 and required explicit keepalive configuration. From 1.29.7, HTTP/1.1 and upstream keepalive are defaults; inspect the installed version and explicit overrides |
+| Treating `keepalive 64` as a connection limit | It caches idle upstream connections per worker, not total active connections; enforce concurrency separately |
+| Static upstream DNS | A literal hostname is commonly resolved at configuration load. Use supported upstream `resolve` with a shared-memory zone, or resolver plus variable-based proxying; test TTL changes and URI behavior |
+| Wrong timeout hierarchy | Separate client idle, cached-upstream idle, connect, read inactivity and end-to-end deadlines. A peer may close a connection before the proxy reuses it |
+| Retrying a write | A failed response does not prove the write was not applied. Respect method/retry semantics and use application idempotency keys for retriable writes |
+| Trusting forwarded IPs | Accept forwarding headers only from configured trusted proxies; otherwise clients can spoof rate-limit and audit identities |
+| Misreading `location` priority | Exact match wins; find the longest prefix, skip regex if that prefix has `^~`, otherwise test regex in configuration order before using the prefix |
 
----
+For a simple HTTP proxy path, active-client capacity is roughly
+`workers × min(worker_connections, available socket FDs) / 2`.
+This is a planning approximation, not an HTTP/2 or memory-capacity guarantee.
+Validate under representative TLS, payload, keepalive and connection churn.
+For upstream keepalive, make the proxy's idle-cache lifetime shorter than
+the backend's idle-close timeout by a safety margin. That lets the proxy
+discard an idle connection before the backend closes it. Keep this
+upstream connection setting separate from the client-facing idle timeout;
+an ALB, Nginx, and the application can each have different timeout rules.
 
-## 3. HAProxy — Architecture, Stick-Tables & Health Checks
+## 3. HAProxy: Routing, Queues and Drain Semantics
 
-### Why SREs Love HAProxy
+- Stick-tables track bounded per-key request/connection statistics in
+  memory. Choose keys carefully: NATed clients share an IP; unauthenticated
+  header keys can be forged.
+- Peer synchronization supports redundancy but has propagation lag and
+  failure semantics; do not promise a strict global rate bound.
+- `maxconn` on a backend server caps connections HAProxy sends to that
+  server. Excess work may wait in HAProxy's queue if a queue is allowed,
+  until its limit or `timeout queue` is reached. Queues protect a backend
+  from overload, but add waiting time and consume resources; set limits from
+  safe backend capacity and the request's end-to-end deadline.
+- `drain` removes normal load-balancing selection but may still allow
+  persistence-bound traffic. `maint` excludes a server and stops health
+  checks; it does not inherently kill all existing sessions.
+- For a hard stop, explicitly manage sessions and verify completion.
+  Do not confuse a health check, graceful drain and forced termination.
+- With HTTP/2, one connection can carry multiple active requests. A
+  connection cap is therefore not always a cap on active application work;
+  monitor request concurrency and queue age as well.
 
-- **Stick-Tables**: In-memory tables track per-IP or per-header counters such as request rate and concurrent connections. HAProxy can synchronize configured tables between peers, but that is not a strongly consistent global rate limiter. Benchmark the actual workload instead of assuming a fixed request rate.
-- **Granular Timeouts & Queuing**:
-  - `timeout connect 3s` (TCP SYN to backend) · `timeout client 30s` · `timeout server 30s` · `timeout http-keep-alive 10s` · `timeout queue 5s`
-  - **`maxconn` per backend server**: HAProxy can cap concurrent connections sent to each backend (`server app1 10.0.1.10:8080 check maxconn 100`) and queue excess requests inside HAProxy instead of melting down a thread-per-request backend (Ruby/Python/legacy Java).
-- **Drain vs Maint**: Setting a server to `drain` via the HAProxy runtime socket (`echo "set server web_back/app1 state drain" | socat stdio /var/run/haproxy.sock`) stops new connections while letting existing sessions/keepalives finish cleanly; `maint` drops it immediately.
+Illustrative HTTP configuration; the certificate PEM must contain the
+appropriate certificate/key material:
 
 ```haproxy
-frontend https_in
-    bind *:443 ssl crt /etc/ssl/certs/site.pem alpn h2,http/1.1
+defaults
     mode http
-    # Track per-IP request rate over 10s; reject if > 100 req/10s
-    stick-table type ip size 1m expire 30s store http_req_rate(10s),conn_cur
+    timeout connect 3s
+    timeout client 30s
+    timeout server 30s
+    timeout http-request 10s
+    timeout http-keep-alive 10s
+    timeout queue 5s
+
+frontend https_in
+    bind *:443 ssl crt /etc/ssl/private/site.pem alpn h2,http/1.1
+    stick-table type ip size 100k expire 30s store http_req_rate(10s),conn_cur
     http-request track-sc0 src
     http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
-
-    acl is_api path_beg /api
+    acl is_api path_beg /api/
     use_backend api_pool if is_api
-    default_backend web_pool
+    default_backend api_pool
 
 backend api_pool
-    mode http
     balance leastconn
-    option httpchk GET /actuator/health/readiness
+    option httpchk GET /health/readiness
     http-check expect status 200
     default-server inter 3s fall 3 rise 2 maxconn 250
     server api1 10.0.3.11:8080 check
     server api2 10.0.3.12:8080 check
 ```
 
----
+**Q:** Does a green backend health check prove safe capacity? **A:** No.
+Validate queue age, concurrent work, dependency saturation, tail latency
+and user journeys. A shallow endpoint can pass while the request path fails.
 
-## 4. Service Mesh (Istio, Linkerd, Cilium) — What You Must Know
-
-### What Problem Does a Service Mesh Actually Solve?
-
-In a 100-microservice architecture, every service needs **mTLS encryption, service-to-service authorization, L7 retries with backoff, circuit breaking, timeouts, canary traffic splitting, and golden-signal metrics/tracing**. Coding that into Java + Python + Go + Node libraries creates version drift. A **Service Mesh** moves that logic out of app code into an infrastructure proxy layer.
-
-### Architecture — Control Plane vs Data Plane
+## 4. Mesh Architecture and Selection
 
 ```text
-Control Plane (istiod / linkerd-destination / cilium-operator)
-  ├── Watches Kubernetes API (Services, EndpointSlices, VirtualServices, AuthorizationPolicies)
-  ├── Built-in CA: issues & rotates short-lived SPIFFE X.509 workload certs (spiffe://cluster.local/ns/prod/sa/payment)
-  └── Pushes config + certs to Data Plane proxies via xDS gRPC API
+ISTIO SIDECAR DATA PATH
+App A -> local Envoy -> network -> destination Envoy -> App B
 
-Data Plane (Option A: Sidecar Model — Istio Classic, Linkerd)
-  Pod: [ init-container (iptables redirect) ] + [ Envoy / linkerd2-proxy sidecar ] <──localhost──> [ App Container ]
-  Every inbound & outbound packet is intercepted via iptables/eBPF → sidecar enforces mTLS, L7 policy, telemetry
+ISTIO CONTROL PATH
+Kubernetes discovery + policies -> istiod -> xDS configuration to Envoy
+Workload identity / CA -> short-lived certificates -> proxy TLS
 
-Data Plane (Option B: Sidecarless / Ambient Model — Istio Ambient, Cilium Service Mesh)
-  Node: [ ztunnel (per-node L4 mTLS DaemonSet) ] + optional [ Waypoint Envoy Proxy (L7 per-namespace/SA) ]
-  Eliminates per-pod sidecar memory overhead & app/sidecar upgrade coupling!
+ISTIO AMBIENT
+Enrolled workload -> node ztunnel (L4 identity/mTLS)
+                 -> optional waypoint Envoy for applicable L7 policy
 ```
 
-### Istio Core CRDs (Asked in Almost Every Mesh Interview)
+Only enrolled and captured traffic receives mesh controls. Excluded ports,
+host-network workloads, unsupported protocols and unenrolled endpoints
+must be considered explicitly. The mesh does not replace application
+authorization, input validation, trace propagation or idempotency.
 
-| CRD | Role | Example Use |
+| Choice | Data plane | Trade-off |
 | --- | --- | --- |
-| **`Gateway`** | Configures north-south edge Envoy load balancer (ports, TLS certs, hosts) | Terminate TLS for `api.example.com:443` at the mesh edge |
-| **`VirtualService`** | Defines **HOW** traffic is routed to a destination (path/header match, weighted canary split, retries, timeouts, fault injection) | Route 95% to `v1`, 5% to `v2`; or route `x-beta-user: true` to `v2`; inject 5s delay on 1% of requests for chaos testing |
-| **`DestinationRule`** | Defines policies applied **AFTER** routing is chosen: subset definitions (`v1`, `v2` by pod labels), load-balancer algorithm, connection pool limits, **OutlierDetection (circuit breaker)**, TLS mode (`ISTIO_MUTUAL`) | Eject any pod returning 5 consecutive `5xx` errors for `30s` (`consecutive5xxErrors: 5`, `baseEjectionTime: 30s`) |
-| **`PeerAuthentication`** | Enforces mTLS mode per mesh/namespace/workload | `mtls: { mode: STRICT }` (reject plaintext) vs `PERMISSIVE` (accept both during migration) |
-| **`AuthorizationPolicy`** | L7 RBAC between services based on cryptographic SPIFFE identity + HTTP method/path/JWT claims | Allow only `spiffe://cluster.local/ns/prod/sa/checkout` to `POST /charge` on `payment-svc` |
-| **`ServiceEntry`** | Registers external services (e.g., `api.stripe.com`, external Oracle DB) into the mesh registry | Control/observe egress traffic through an Istio Egress Gateway |
+| Istio sidecar | Envoy per Pod | Broad policy surface; per-Pod resource and lifecycle overhead |
+| Istio ambient | ztunnel plus optional waypoints | Separates L4 and L7 deployment; check feature, protocol and topology support |
+| Linkerd | Purpose-built Rust proxy | Different control APIs and feature set; not Envoy/xDS or Istio CRDs |
+| Cilium | eBPF networking and Envoy for applicable L7 paths | CNI/kube-proxy replacement and mesh features are configuration-dependent; not Istio ztunnel |
+| Consul / Kuma | Typically Envoy with their own control planes | Useful hybrid/multi-zone models; adds identity, discovery and control-plane operations |
 
-### Istio vs Linkerd vs Cilium vs Consul / App Mesh / Kuma (X vs Y)
+AWS App Mesh reached its announced end of support on **30 September
+2026**; treat it as a historical/migration topic, not a new deployment
+recommendation.
 
-| Mesh | Data Plane | Control Plane | Cloud / Platform Focus & Trade-offs |
-| --- | --- | --- | --- |
-| **Istio (Sidecar / Ambient)** | **Envoy** (C++) or `ztunnel` (Rust) + Waypoint | `istiod` | K8s-heavy + hybrid VMs; richest CRD surface; ~50–100MB/pod in sidecar mode (low in Ambient); **~2.5ms baseline mTLS latency** |
-| **Linkerd** | **`linkerd2-proxy`** (purpose-built Rust) | `linkerd-control` | K8s-only; simpler, lighter (~15–20MB/pod, sub-ms p99 latency), Gateway API native |
-| **Cilium Service Mesh** | **eBPF in kernel** (L3/L4) + **Envoy per-node** (L7) | `cilium-operator` | Replaces CNI + `kube-proxy` + Mesh in one stack; zero sidecar overhead for L4 |
-| **Consul Service Mesh** | Envoy | Consul | Multi-platform (bridging legacy VMs + Kubernetes) |
-| **AWS App Mesh** | Envoy | AWS Cloud | ECS, EKS, EC2 AWS-native |
-| **Kuma / Kong Mesh** | Envoy | Universal (`kuma-cp`) | Multi-cluster, multi-zone universal mesh |
+### Service mesh and API gateway: related, different jobs
 
-### Service Mesh vs API Gateway (Complementary, Not Competing)
-
-| Attribute | **Service Mesh** | **API Gateway** |
+| Question | Service mesh | API gateway |
 | --- | --- | --- |
-| **Traffic scope** | **East–West** (service-to-service inside cluster/mesh) | **North–South** (external client-to-service at edge) |
-| **Security** | mTLS everywhere (`STRICT` / `PERMISSIVE`), SPIFFE identity, L7 RBAC | OAuth2/OIDC login, API keys, WAF, edge rate-limiting |
-| **Observability** | Full internal service-to-service dependency graph (Kiali, Jaeger, Prometheus) | Edge entry metrics & access logs only |
-| **Deployment** | Sidecars per pod or per-node eBPF/`ztunnel` | Edge perimeter proxy |
+| **Main traffic** | Service-to-service traffic inside an environment or mesh (east–west) | Requests entering from users or external clients (north–south) |
+| **Main controls** | Workload identity, service-to-service mTLS, internal routing, and service-level telemetry | Public API authentication, request quotas, client-facing routes, and API lifecycle controls |
+| **Where it runs** | Often proxies beside workloads or on nodes, managed by a mesh control plane | Usually an edge or ingress layer in front of services |
 
-**When to Use vs Avoid a Service Mesh**:
+They can be used together: a gateway protects and routes incoming client
+requests, while the mesh applies identity and traffic rules between
+services. Their features can overlap, so assign one clear owner for each
+policy to avoid applying conflicting retries, timeouts, or authorization
+rules at multiple hops.
 
-- **Use when**: 15+ microservices, strict zero-trust/mTLS compliance, canary/A-B traffic shaping, multi-cluster/hybrid VM+K8s routing (via **Istio Mesh Gateway** + Istio agent on VMs), or polyglot stacks where per-language retry/auth libraries drift.
-- **Avoid when**: small system/monolith, no east-west mTLS/traffic-shaping requirement, or low Kubernetes operational maturity.
+Choose a mesh because required identity, traffic policy and telemetry
+justify the operational cost, not because the service count exceeds a
+magic threshold. Compare with libraries and simpler gateways under the
+same requirements. Benchmark CPU, memory and p99 overhead using actual
+payloads, connection reuse, filters and concurrency; there is no universal
+"2.5 ms mTLS cost."
 
----
-
-## 5. Envoy Filters & WebAssembly (Wasm) — The Enforcement Engine of Istio
-
-Istio **does not** route packets itself — `istiod` compiles high-level CRDs (`VirtualService`, `DestinationRule`, `PeerAuthentication`, `RequestAuthentication`, `AuthorizationPolicy`, `EnvoyFilter`) into **Envoy filter configurations** and pushes them dynamically via the **xDS gRPC API** with zero proxy restarts.
-
-### Envoy Filter Pipeline Order
+### Hybrid and multi-network path
 
 ```text
-Inbound / Outbound Packet
-  ──▶ Listener
-        ──▶ Listener Filters (e.g. TLS inspector — detects TLS/ALPN/protocol)
-              ──▶ FilterChain
-                    ──▶ Network Filters (L4: tcp_proxy, sni_cluster, client_ssl_auth, L4 RBAC)
-                          ──▶ HTTP Connection Manager (L7 HTTP Filters: cors, jwt_authn, rbac, fault, Wasm, ext_authz, metadata_exchange, stats)
-                                ──▶ Router (forwards to upstream cluster/subset)
+Same reachable network:
+source proxy -> destination proxy -> application
+
+Separate networks:
+source proxy -> east-west gateway -> remote workload proxy -> application
+
+Supporting control:
+VM agent / Kubernetes discovery -> control plane -> endpoints + identity
 ```
 
-### Built-in & Istio-Injected Envoy Filters
+An east-west gateway bridges configured network reachability; it is not a
+mandatory hop for every same-network call. Validate discovery, addresses,
+firewall routes, trust roots, certificate rotation and remote API-server
+access independently. Multiple clusters do not guarantee independent
+failure domains or disaster recovery.
 
-| Envoy / Istio Filter | Layer | Purpose |
+## 5. Istio APIs, Envoy Filters and Authentication
+
+| API | Job | Important distinction |
 | --- | --- | --- |
-| `envoy.filters.listener.tls_inspector` | Listener | Inspects TLS ClientHello (SNI, ALPN) before choosing FilterChain |
-| `envoy.filters.network.sni_cluster` / `client_ssl_auth` | Network (L4) | SNI routing for mTLS & peer certificate identity verification |
-| `envoy.filters.http.jwt_authn` | HTTP (L7) | Verifies JWT signature against `jwksUri` (injected by `RequestAuthentication`) |
-| `envoy.filters.http.rbac` | HTTP (L7) | Enforces L7 service-to-service RBAC (injected by `AuthorizationPolicy`) |
-| `envoy.filters.http.fault` | HTTP (L7) | Injects delays and HTTP abort codes (injected by `VirtualService.http.fault`) |
-| `envoy.filters.http.cors` | HTTP (L7) | Enforces CORS policies |
-| `istio.metadata_exchange` & `istio.stats` | HTTP (L7) | Exchanges peer workload metadata & emits Prometheus golden-signal metrics |
+| `Gateway` | Listener/TLS settings for edge traffic | Istio Gateway and Kubernetes Gateway API are different APIs |
+| `VirtualService` | Routing, weights, headers, timeouts, retries, fault injection | Route selection is not backend health or authorization |
+| `DestinationRule` | Subsets, connection pools, TLS and outlier detection | Host ejection differs from capacity circuit breaking |
+| `PeerAuthentication` | Workload mTLS acceptance mode | `STRICT` rejects plaintext on applicable paths; identity still needs authorization |
+| `RequestAuthentication` | Validate presented JWTs | Missing JWT is accepted unless authorization requires a principal |
+| `AuthorizationPolicy` | Allow/deny applicable workload requests | Verify interactions with other policies and port/protocol capture |
+| `ServiceEntry` | Register external destinations in discovery | Registration alone does not enforce all egress restrictions |
 
-### Real Example 1: Custom Header Injection via `EnvoyFilter` CRD
+```text
+Listener filters (e.g. TLS inspector)
+  -> selected filter chain
+  -> TLS transport socket where configured
+  -> network filters / HTTP connection manager
+  -> ordered HTTP filters (JWT, authz, telemetry, extensions)
+  -> router -> upstream cluster
+```
+
+TLS encryption and peer certificate validation belong to the TLS transport
+socket, not a universal `client_ssl_auth` filter. Standard Istio policies
+generate Envoy configuration without requiring an `EnvoyFilter` resource.
+Use `EnvoyFilter` only when supported high-level APIs cannot express the
+requirement; patch matching and upgrade compatibility are fragile.
+
+For normal routed request-header insertion, prefer a `VirtualService`
+over an invented `envoy.filters.http.header_to_add` extension:
 
 ```yaml
-apiVersion: networking.istio.io/v1alpha3
-kind: EnvoyFilter
+apiVersion: networking.istio.io/v1
+kind: VirtualService
 metadata:
-  name: add-custom-header
+  name: api
 spec:
-  workloadSelector:
-    labels: { app: my-service }
-  configPatches:
-    - applyTo: HTTP_FILTER
-      match:
-        context: SIDECAR_INBOUND
-        listener:
-          filterChain:
-            filter:
-              name: "envoy.filters.network.http_connection_manager"
-      patch:
-        operation: INSERT_BEFORE
-        value:
-          name: "envoy.filters.http.header_to_add"
-          typed_config:
-            "@type": "type.googleapis.com/envoy.extensions.filters.http.header_to_add.v3.Config"
-            header: { key: "x-custom", value: "experimental" }
+  hosts: [api.default.svc.cluster.local]
+  http:
+    - headers:
+        request:
+          set:
+            x-platform: interview-example
+      route:
+        - destination:
+            host: api.default.svc.cluster.local
 ```
 
-### Real Example 2: Enforce JWT Authentication (`RequestAuthentication`)
+To require a JWT, combine validation and authorization. This example
+assumes the selected HTTP workload is captured by Istio and the issuer's
+JWKS is reachable:
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: RequestAuthentication
 metadata:
-  name: jwt-auth
+  name: api-jwt
 spec:
   selector:
-    matchLabels: { app: my-service }
+    matchLabels: {app: api}
   jwtRules:
-    - issuer: "https://auth.example.com"
-      jwksUri: "https://auth.example.com/.well-known/jwks.json"
+    - issuer: https://auth.example.com
+      jwksUri: https://auth.example.com/.well-known/jwks.json
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: api-require-jwt
+spec:
+  selector:
+    matchLabels: {app: api}
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            requestPrincipals: ["*"]
 ```
 
-### Custom Business Logic (`WasmPlugin` CRD) & Debugging Envoy Filters
+Test missing, expired, bad-signature, wrong-issuer and valid tokens.
+Additional allow policies can widen access; check the effective policy set.
+mTLS workload identity and JWT end-user identity are separate.
 
-- **WebAssembly (`WasmPlugin`)**: Write custom L7 filters (PII redaction, custom hmac auth, custom logging) in Rust, TinyGo, or C++ and deploy via `WasmPlugin` CRD — runs sandboxed inside Envoy without compiling custom proxy binaries or fragile Lua scripts.
-- **Debugging live Envoy filter state**:
+Wasm extensions can implement custom proxy logic but still consume CPU,
+memory and latency budget. Validate ABI/version compatibility, failure
+policy and sandbox limits. Avoid moving core business transactions into
+proxy filters.
 
-  ```bash
-  kubectl exec <pod> -c istio-proxy -- pilot-agent request GET config_dump > dump.json
-  # Inspect "listener_filters" and "http_filters" in dump.json to verify EnvoyFilter patches
-  istioctl proxy-status                        # check CDS/LDS/EDS/RDS sync status across all pods
-  istioctl analyze -n <ns>                     # detect conflicting VirtualServices / missing subsets
-  ```
+```bash
+istioctl analyze -n <namespace>
+istioctl proxy-status
+istioctl proxy-config routes <pod> -n <namespace>
+istioctl proxy-config clusters <pod> -n <namespace>
+kubectl logs <pod> -c istio-proxy -n <namespace> --tail=100
+```
 
-- **When EnvoyFilters Go Wrong** (always test in one namespace first):
-  - *Infinite `503`s* → wrong routing filter order (`INSERT_BEFORE` placed after `envoy.filters.http.router`).
-  - *Broken TLS handshake* → bad listener/network filter match.
-  - *App unreachable* → inbound `filterChain` port/protocol mismatch.
-  - *Sidecar CPU spikes* → heavy regex or unoptimized Wasm filter on every request.
+A synchronized proxy can still have the wrong route, endpoint, trust root
+or policy. Inspect effective configuration; treat dumps as potentially
+sensitive and redact before sharing.
 
----
+## 6. Resilience: Different Controls Solve Different Failures
 
-## 6. Circuit Breaker & Distributed Resilience Patterns
-
-A **Circuit Breaker** prevents a slow or failing downstream dependency from exhausting caller connection pools/threads and causing a cascading outage — **failing fast** instead of waiting for timeouts.
-
-### State Machine (`Closed → Open → Half-Open`) & Control Parameters
-
-| State | Behavior | Transition Trigger |
+| Control | Mechanism | Failure or trade-off |
 | --- | --- | --- |
-| **Closed** | Requests pass through normally; error counter tracks failures | Trips to **Open** when `Failure Threshold` exceeded (e.g., 5 consecutive 5xx or >50% errors in 10s) |
-| **Open** | Rejects requests **immediately** (fail-fast / invoke fallback) | Transitions to **Half-Open** after `Timeout Duration` (`baseEjectionTime`, e.g., 30s) |
-| **Half-Open** | Allows a small number of trial requests (`1–3` probes) | If probes succeed → **Closed**; if any probe fails → re-opens with exponential backoff (`30s → 60s → 120s`) |
+| Application circuit breaker | Closed/open/half-open around dependency calls | Explicit thresholds and recovery probes; a fallback must preserve business semantics |
+| Envoy capacity circuit breaker | Bounds connections, pending requests, requests or retries | Overflow can fail fast; not the application's three-state breaker |
+| Outlier detection | Eject unhealthy upstream hosts temporarily | Ejecting too many hosts can overload survivors; not quorum/fencing |
+| Timeout/deadline | Bounds waiting and propagates remaining budget | Read inactivity timeout is not always an end-to-end deadline |
+| Retry | Repeat a safe transient operation | More load, duplicates and multiplied attempts across layers |
+| Bulkhead | Separate pools/concurrency by dependency or tenant | Better containment, possibly lower pooled utilization |
+| Rate limit / load shedding | Bound admitted work | Request-rate limits do not always control expensive-request concurrency |
 
-### Circuit Breaker vs Retry vs Other Resilience Patterns (All Work Together)
+An **application circuit breaker** usually wraps calls from a service to a
+dependency. It has three common states:
 
-| Pattern | When Used | Behavior | Impact on Failing Downstream |
-| --- | --- | --- | --- |
-| **Circuit Breaker** | Persistent downstream failure / high latency | Stops calling downstream; fails fast (`503 UO` in Envoy) | **Reduces load** so downstream can recover |
-| **Retry Policy** | Transient network blip / single-pod hiccup | Retries with exponential backoff + jitter | **Increases load** (dangerous without a retry budget / breaker!) |
-| **Timeout** | Slow dependency | Aborts call after deadline (`downstream < upstream`) | Frees caller thread/socket |
-| **Bulkhead** | Resource isolation per dependency | Dedicates separate thread/connection pool per downstream | Contains blast radius so one dead API can't starve others |
-| **Rate Limiter / Load Shedder** | Traffic spike / DDoS | Rejects excess traffic (`429`) at edge/caller | Caps max concurrency |
+- **Closed:** calls are allowed. The caller records failures or slow
+  responses over a chosen window.
+- **Open:** after the configured failure threshold is reached, the caller
+  stops sending calls for a short period. It fails quickly or uses a safe
+  fallback instead of waiting on a dependency that is already failing.
+- **Half-open:** after the wait period, the caller allows a small number of
+  test calls. If the dependency responds successfully, calls resume; if it
+  still fails, the breaker opens again.
 
-- **Where Circuit Breakers Run**: Always at the **caller/client side** (API Gateway, BFF, calling microservice via Resilience4j, Envoy sidecar via Istio `DestinationRule.trafficPolicy.outlierDetection`, or client SDK).
-- **Fallback Strategies When Open**: (1) Serve stale **cached response** (e.g., last known recommendations), (2) Return safe **default response**, (3) Route to **backup read replica / secondary provider**, or (4) Queue asynchronously (e.g., payment retry queue) / return graceful `"Service busy, retry later"`.
+Choose the failure signal, window, threshold, and wait period from service
+behavior and test them under load. A threshold copied from another system
+can either let failures spread or block a dependency that has already
+recovered. A fallback must keep the business meaning correct: showing
+cached recommendations may be acceptable, but reporting a payment as
+successful before it is durably accepted is not. Envoy outlier detection
+ejects unhealthy hosts from a pool; it is useful but is not automatically
+the same as an application-level, three-state breaker.
 
----
+Three attempts at each of three retrying layers can create **27 backend
+attempts** for one logical request. Assign retry ownership, cap attempts,
+use backoff/jitter and enforce a common deadline. Reserve time for cleanup
+and response propagation; do not spend the entire caller budget on one hop.
 
-## 7. Real-Life Production Case Studies (Interview Scenarios)
+Serving stale recommendations may be acceptable; reporting a payment as
+successful without durable acceptance is not. A queue fallback requires
+durability, idempotency, bounded backlog and an honest asynchronous status.
 
-### Case Study 1: Intermittent `502 Bad Gateway` Behind Nginx / ALB UnderNormal Load
+## 7. Production Failure Cases
 
-- **Symptom**: 0.5% of requests fail with `502 Bad Gateway` during quiet periods and traffic ramps; backend app logs show **zero errors** (the request never reached the app handler).
-- **Root Cause**: **Keepalive Idle Timeout Race Condition**. The Load Balancer (ALB or Nginx) had an upstream idle keepalive timeout of `60s`, while the backend server (Node.js default `keepAliveTimeout = 5000ms` or Spring Boot Tomcat `connection-timeout = 20s`) closed the idle TCP connection at `5s`/`20s`. At the exact millisecond the backend sent a TCP `FIN` to close the idle socket, the LB reused that socket to forward a new HTTP request → kernel replied `RST` → LB returned `502`.
-- **Fix**: **Always set `Backend Idle Timeout > Load Balancer Idle Timeout`** (e.g., ALB idle timeout = `60s`, Nginx/App `keepAliveTimeout = 65s`, `headersTimeout = 66s`).
+### Case 1: Intermittent 502 with no application errors
 
-### Case Study 2: K8s Ingress-Nginx Latency Spikes & Dropped WebSockets During High Deploy/Autoscale Churn
+- **Q:** Where do you investigate? **A:** Identify the hop emitting 502;
+  compare proxy upstream timing and resets with backend connection logs.
+  Requests may never reach the handler.
+- **Evidence:** idle-close/reuse races, malformed responses, TLS failures,
+  connection refusal and drain termination are different hypotheses.
+- **Change:** for a proven reuse race, expire the proxy's cached upstream
+  connection before the backend closes it, with a margin. For ALB/backend
+  paths, check their specific idle semantics. Do not confuse this with
+  request/header timeouts or blindly raise every timeout.
+- **Prove:** test idle periods, bursts and graceful backend shutdown;
+  verify error rate, connection churn and p99 latency.
 
-- **Symptom**: Every time HPA scales pods or deployments roll out, p99 latency jumps and long-lived WebSocket/gRPC streams disconnect across unrelated services.
-- **Root Cause**: Previously, every Endpoint change caused `ingress-nginx` to rewrite `nginx.conf` and run `nginx -s reload`, forking new workers and keeping old "shutting-down" workers in memory holding open connections (consuming 2–4× RAM until OOMKilled or `worker-shutdown-timeout` killed the connections).
-- **Fix**: Enable **`ingress-nginx` Lua dynamic upstream endpoints** (which updates endpoints in shared memory via Lua without reloading Nginx workers when only pod IPs change), tune `worker-shutdown-timeout`, or migrate to an Envoy/Gateway API controller (which updates endpoints dynamically via xDS without reloads).
+### Case 2: Rollouts disconnect WebSockets or gRPC streams
 
-### Case Study 3: Istio Sidecar Startup Race Condition (`Connection refused` in Init / Job Pods)
+- **Q:** What distinguishes reload churn from normal draining? **A:**
+  Correlate disconnects with reloads, old-worker lifetime, memory, endpoint
+  changes and termination events. Some controller versions update
+  endpoints dynamically; not every endpoint change causes a reload.
+- **Change:** tune bounded drain behavior, client reconnect/backoff and
+  termination handling. Validate stream duration and endpoint removal.
+- **Lifecycle:** community **ingress-nginx retired in March 2026**.
+  Plan migration to a maintained controller or Gateway API implementation;
+  Gateway API itself is not a running proxy. F5 NGINX Ingress Controller
+  is a different product.
 
-- **Symptom**:1. App container starts faster than `istio-proxy` sidecar and immediately fails trying to connect to Postgres/Vault during boot (`Connection refused`). 2. Kubernetes `Job` pods finish their work, main container exits `0`, but the Pod stays `Running (1/2)` forever because `istio-proxy` never exits!
-- **Fix**:
-  1. Enable **`holdApplicationUntilProxyStarts: true`** (or K8s 1.28+ native sidecar containers `restartPolicy: Always` in `initContainers`) so Envoy is ready before the app container starts.
-  2. For `Job` pods: either call `POST http://localhost:15020/quitquitquit` at the end of the job script to shut down Envoy, or use native K8s sidecars (which K8s automatically terminates once all main Job containers exit `0`).
+### Case 3: Application starts before proxy; Jobs never finish
 
-### Case Study 4: Envoy `503 UC` vs `503 UF` vs `503 UO` Debugging
+- **Q:** What is the lifecycle issue? **A:** An application may need a
+  ready proxy at startup, while a traditional long-running sidecar can
+  prevent a Job Pod from completing after the main container exits.
+- **Change:** use supported Istio startup ordering or native Kubernetes
+  sidecars, first available in 1.28 and stable in 1.33. Native sidecars
+  are restartable init containers (`restartPolicy: Always`); readiness
+  requires the appropriate probes, not just process creation.
+- **Prove:** validate application dependency startup, successful and
+  failed Job completion, Pod termination and cleanup on the deployed
+  Kubernetes/Istio versions. Legacy proxy-shutdown hooks need an explicit
+  tested lifecycle contract.
 
-When Istio/Envoy returns a `503`, the **Envoy Response Flag** in the access log tells you the exact root cause in 5 seconds:
+### Case 4: Envoy returns 503
 
-- **`UF` (Upstream Connection Failure)**: Envoy couldn't establish TCP/mTLS to the pod (wrong port, `PeerAuthentication` STRICT vs plaintext mismatch, NetworkPolicy blocking).
-- **`UC` (Upstream Connection Termination)**: Backend pod closed the connection prematurely before sending response headers (keepalive timeout race, or pod killed by SIGKILL during rollout without `preStop` sleep).
-- **`UO` (Upstream Overflow)**: Envoy **Circuit Breaker** tripped (`DestinationRule` `maxConnections` or `maxPendingRequests` exceeded).
-- **`NR` (No Route Configured)**: `VirtualService` host/subset doesn't match any `DestinationRule` subset.
+| Flag | What it narrows down | Next evidence |
+| --- | --- | --- |
+| `UF` | Upstream connection failure | TCP reachability, TLS trust/SNI, endpoint port and policy |
+| `UC` | Upstream connection termination | Backend resets, shutdown, idle-close and process events |
+| `UO` | Upstream overflow | Pool/concurrency/retry limits and saturation |
+| `UH` | No healthy upstream | Endpoint health, readiness and ejection |
+| `NR` | No route | Listener/host/path match and effective route config |
+| `NC` | Cluster not found | Referenced cluster/subset and generated cluster config |
+| `UT` | Upstream request timeout | Dependency latency, queue wait and timeout budget |
 
----
+Flags describe a proxy failure category, not an exact root cause. Include
+response-code details, route/cluster names and timing in the investigation.
 
-## 8. Recall — Sound Bites
+## 8. Staff-Level Sound Bites
 
-- "Check the Nginx version and upstream HTTP settings before relying on keepalive; use a connection pool and measure connection churn."
-- "Backend keepalive timeout must ALWAYS be greater than the Load Balancer's idle timeout, or you get race-condition `502`s."
-- "For changing upstream DNS, use a supported dynamic-resolution configuration and verify its behavior."
-- "HAProxy stick-tables support local rate controls; capacity and peer synchronization depend on configuration and workload."
-- "Istio: `Gateway` = edge door, `VirtualService` = routing rules, `DestinationRule` = subset/circuit-breaker policy after routing."
-- "Envoy access log flags: `UF` = connect/mTLS failed, `UC` = backend closed early (keepalive/SIGTERM race), `UO` = circuit breaker tripped."
+- "A mesh standardizes transport policy; the application still owns correctness."
+- "Node replacement is not storage or membership recovery."
+- "Capacity circuit breaking, unhealthy-host ejection and application breakers are different."
+- "I budget deadlines and retries across the path, not independently per proxy."
+- "A transport identity proves who called; authorization decides what they may do."
+- "Benchmark mesh overhead; never quote a universal mTLS latency."
+
+## 9. Telemetry and Control-Plane Failure
+
+```text
+Proxy counters/histograms -> Prometheus -> Grafana
+Proxy/app spans -> OpenTelemetry Collector -> trace backend -> trace UI
+Proxy/app structured access logs -> collector -> log backend -> search UI
+Alert evaluation -> Alertmanager -> independent on-call notification
+```
+
+Kiali visualizes service topology; it is not a substitute for trace storage.
+OpenSearch is a possible backend, not a mandatory hop for all telemetry.
+Applications must propagate context across calls and queues; mesh spans
+alone do not reveal database internals or explain business correctness.
+
+If `istiod` is unavailable, existing Envoy proxies can continue with their
+last accepted configuration. New discovery/configuration and certificate
+issuance/rotation may fail; success depends on cached state and certificate
+lifetime. Test prolonged outages, new Pods, endpoint churn and restoration.
+
+## 10. Quick Reference
+
+| Item | Recall precisely |
+| --- | --- |
+| Nginx `proxy_http_version` | Default changed to 1.1 in 1.29.7 |
+| Nginx upstream `keepalive` | Idle connection cache per worker; not total capacity |
+| Nginx `proxy_read_timeout` | Inactivity between reads, not a whole-response time limit |
+| Kubernetes native sidecars | Stable since 1.33; restartable init containers |
+| Istio JWT validation | Pair `RequestAuthentication` with authorization to require a token |
+| MQTT / storage failure | Transport QoS and healthy compute do not establish distributed-state recovery |
+| Maintenance lifecycle | Community ingress-nginx retired March 2026; App Mesh end of support September 2026 |
+
+Check installed versions and effective configuration before relying on a
+default or lifecycle feature.

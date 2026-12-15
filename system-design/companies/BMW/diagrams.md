@@ -1,6 +1,9 @@
 # BMW Cloud Data Hub & Datahub Portal — Diagrams (Mermaid)
 
-Diagrams 1-2 are reconstructed from BMW/AWS's own published architecture descriptions (see `README.md` → Sources). Diagrams 3-4 model the likely architecture of the **Datahub web application** this specific role owns — labeled **(inference)** since BMW hasn't published that app's internals; it's a standard, defensible shape for the exact stack in the JD (Angular + Node/Express + PostgreSQL/Drizzle + ECS + Lambda).
+Diagrams 1-2 reconstruct published Cloud Data Hub descriptions. Diagrams
+3-6 are proposed Datahub application designs, not confirmed BMW internals.
+Diagram 7 summarizes the reported ConnectedDrive chaos experiments from
+June 2024; ConnectedDrive and CDH are distinct platforms.
 
 ## 1) Cloud Data Hub — Platform-Level Architecture (sourced)
 
@@ -226,3 +229,39 @@ flowchart TB
 - No long-lived AWS keys in repo secrets; OIDC + STS issues short-lived credentials per workflow run.
 - The deploy role only permits ECR push and ECS updates; CloudWatch alarms updates are optional but recommended.
 - Smoke tests gate promotion; full E2E runs can be nightly to keep PR feedback fast.
+
+---
+
+## 7) ConnectedDrive: AZ Failure and Recovery Boundaries
+
+```text
+EXPERIMENT CONTROL PATH
+Cloud ITEE coordinator -> AWS FIS -> selected one-AZ failure actions
+Operations observes recovery and can halt injection / initiate mitigation
+
+MQTT DATA PATH
+Vehicles -> self-managed MQTT cluster (EC2 + EBS, three AZs)
+          -> intended publish/subscribe delivery across the cluster
+AZ loss -> replacement nodes -> unintended second cluster
+        -> vehicles connect to either cluster -> undeliverable messages
+Observed mitigation: operations intervened before customer impact
+
+DEVELOPER-PLATFORM RECOVERY PATH
+AZ loss -> replacement EKS nodes in a surviving AZ
+        -> application still depends on original AZ's EBS cache volume
+        -> inaccessible cache -> degraded performance
+        -> new volumes in surviving AZs -> cache repopulation
+Reported degradation: 15-20 minutes, not a complete outage measurement
+```
+
+**Decision:** cross-AZ capacity is necessary but not sufficient. Broker
+membership, storage locality and warm-up load determine usable recovery.
+
+**Trade-off:** disposable cache can be rebuilt; authoritative state needs
+replication or restore with explicit RPO, RTO and consistency semantics.
+An EBS volume cannot simply attach to a node in another AZ.
+
+**Prove:** a proposed repeat experiment should measure one coherent broker
+cluster, successful message delivery, reconnect/backlog recovery, usable
+storage, cache hit rate and user-facing latency. FIS and observation tools
+are control/support paths, not mandatory traffic hops.

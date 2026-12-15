@@ -228,10 +228,8 @@ these layers differently.
 | Does it correct drift continuously? | It can, when configured | Do not assume it does |
 | Is the whole release atomic? | Depends on the controller and application | No; earlier releases may stay updated if a later one fails |
 
-Deep dives: [CI/CD and GitOps](./Production-CI-CD-and-GitOps-Deep-Dive.md),
-[enterprise deployment](./Enterprise-Microservice-Deployment-Recipe.md),
-[DevOps scenarios](./DevOps-Case-Studies-and-Scenario-Questions.md), and
-[Kubernetes GitOps](../kubernetes/07-gitops-argocd.md).
+Deep dives are provided in the production CI/CD deep-dive note, the
+enterprise deployment recipe, and the merged interview sheet.
 
 ---
 
