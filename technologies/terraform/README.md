@@ -5,8 +5,7 @@
 - **Core interview:** [Fundamentals and HCL](./Terraform-Fundamentals-and-HCL.md) → [State and Backends](./Terraform-State-Backends-and-Drift.md)
 - **System design:** [Modules and Repository Design](./Terraform-Modules-and-Repository-Design.md) → [GitOps, Security and Scale](./Terraform-GitOps-Security-and-Scale.md)
 - **Advanced/platform:** [Platform and Ecosystem](./Terraform-Advanced-Platform-and-Ecosystem.md)
-- **Scenario round:** [Scenarios and Rapid Review](./Terraform-Scenarios-and-Rapid-Review.md)
-- **Mock interview:** [Staff Question Bank](./Terraform-Staff-Interview-Question-Bank.md)
+- **Mock interview, scenarios and rapid revision:** [Interview Questions and Scenarios](./Terraform-Interview-Questions-and-Scenarios.md)
 - **Source audit:** [Source Coverage](./Source-Coverage.md)
 
 ### Recommended sequence
@@ -15,14 +14,14 @@
 2. Study fundamentals, then state/backends.
 3. Practice modules and GitOps as system-design topics.
 4. Review advanced platform trade-offs.
-5. Answer scenario/question-bank prompts aloud without notes.
+5. Practice the flat question bank: explain the normal path, failure, decision, and validation aloud.
 
 ## Mental Model
 
 ```text
 HCL desired state + provider schemas
 → dependency graph
-→ refresh live objects and read state
+→ read state and refresh known remote objects
 → plan proposed actions
 → policy/review gate
 → apply through provider APIs
@@ -49,6 +48,14 @@ scope and ownership → state/blast-radius boundary
 
 State assumptions, identify destructive/replacement risk, preserve a rollback/recovery path, and explain how concurrent or out-of-band changes are controlled.
 
+### Plain-language terms
+
+- **Invariant:** a rule that must always hold, such as one live writer per state.
+- **Blast radius:** the resources, teams, and users a failed change can affect.
+- **Reconciliation:** bring intended configuration and actual infrastructure back into agreement.
+- **Paved road:** a supported self-service workflow that makes the safe path easy.
+- **Cohort:** a small group of stacks upgraded together before wider rollout.
+
 ## Core Invariants
 
 - One independently operated stack has one explicit state and ownership boundary.
@@ -59,6 +66,14 @@ State assumptions, identify destructive/replacement risk, preserve a rollback/re
 - Drift has an explicit owner and remediation policy.
 - Secrets marked `sensitive` are hidden from normal output, not removed from state.
 
-## Source Policy
+## Version and Tool Traps
 
-These notes consolidate the editable `[WIP] Terraform.md` source. The PDFs remain unchanged as reference material. Product/version details should be checked against the Terraform and provider documentation used by the interview or project.
+- Terraform, OpenTofu, Pulumi, AWS CDK, Bicep, Crossplane, and wrappers have different state, identity, and reconciliation models.
+- CDK for Terraform is retired and unsupported since December 10, 2025; AWS CDK is a separate CloudFormation-based tool.
+- Modern S3 locking is opt-in; legacy DynamoDB locking is deprecated.
+- Failed `check` assertions warn; mandatory security needs blocking controls.
+- Removing a resource block also removes its `prevent_destroy` rule.
+- A sensitive value can remain in state and machine-readable artifacts.
+- A clean plan does not prove application health, safe data migration, or the absence of unmanaged resources.
+
+The question bank includes documented Wayfair, Toyota, Helvetia, and Duke Energy cases. Their reported architecture is separated from hypothetical interview extensions; no invented incident or personal-experience claim is presented as fact.

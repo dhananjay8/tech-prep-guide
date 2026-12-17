@@ -52,6 +52,11 @@ freeze writers → back up source and destination
 
 Never copy state while applies can run. Changing a state key/workspace can point Terraform at an empty state and produce mass-create plans; treat backend address/key changes as identity migrations.
 
+- `init -migrate-state` attempts to copy existing state into the new backend.
+- `init -reconfigure` discards cached backend configuration and initializes the selected backend; it does not migrate the old state.
+- `-backend-config` is for backend settings, not root input variables. Backend blocks cannot reference variables, locals, or resources.
+- Never place credentials in backend HCL or backend-config files: cached backend metadata and saved plans can retain them. Use workload identity or the backend's credential chain.
+
 ## 5. Locking and Consistency
 
 A lock prevents concurrent state-changing operations; it does not make provider API operations transactional.
@@ -69,7 +74,46 @@ Never automate blind force-unlock.
 
 Locking relies on every writer using the same backend and lock mechanism. It cannot prevent console/API changes, a second state from managing the same object, or side effects already accepted by a provider API. Backend replication alone does not make multi-region active-active state writing safe.
 
-For S3 backends, locking capabilities and recommended configuration depend on Terraform version; standardize one supported organization-wide approach and verify current documentation during migration.
+The local backend also supports locking, but it is unsuitable as a team's shared durable state system. Remote storage does not imply that locking is enabled or even supported.
+
+### S3 native lockfile
+
+```hcl
+terraform {
+  required_version = ">= 1.11, < 2.0"
+
+  backend "s3" {
+    bucket       = "example-platform-state"
+    key          = "prod/network/terraform.tfstate"
+    region       = "us-east-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+```
+
+The bucket is an example name and must already exist. Bootstrap backend storage separately; enable versioning, block public access, restrict deletion, enforce TLS, and configure the required KMS controls.
+
+- S3 locking is opt-in; `use_lockfile` defaults to `false`.
+- S3 native locking was available as a preview in Terraform 1.10 and became generally available in 1.11. The example requires 1.11 or later; pin and test your actual CLI version.
+- The lock object is the state key plus `.tflock`. Grant `GetObject`, `PutObject`, and `DeleteObject` on that lock object.
+- Grant state `GetObject`/`PutObject` and scoped bucket listing. The normal default-workspace state path does not need `DeleteObject`; workspace deletion has different requirements.
+- KMS encryption requires appropriate key permissions as well as S3 permissions.
+- `dynamodb_table` is legacy, deprecated locking. Do not copy it as the default modern design.
+- During migration, clients configured for both mechanisms acquire both locks and can bridge the transition. A legacy DynamoDB-only writer and an S3-only writer do not coordinate.
+- A CI concurrency key must use canonical backend/state identity, not merely the repository name.
+
+Use `-lock-timeout=5m` to wait for legitimate contention rather than disabling the lock. A lock timeout is a workflow choice, not permission to force-unlock.
+
+### Safe mixed-client rollout
+
+1. Inventory every writer, including local scripts, scheduled drift scans, CI, and recovery tooling. Freeze unknown or unmanaged writers.
+2. Roll compatible clients from DynamoDB-only to **both** lock mechanisms. Keep DynamoDB as the common lock until no old clients remain.
+3. Test that two clients contend for the same state and that each can release its own lock. Check lockfile and DynamoDB permissions.
+4. Roll clients from both mechanisms to S3-only. During this phase, S3 is the common lock; do not allow an old DynamoDB-only client back in.
+5. After inventory and contention checks pass, remove the old locking configuration and permissions. Roll back only to a configuration that still shares a lock with every active writer.
+
+A plan role can require permission to create and delete its backend lock even if its cloud provider permissions are read-only. Lock-object write access is not permission to modify workload resources.
 
 ## 6. Crash and Partial-Apply Semantics
 
@@ -86,6 +130,10 @@ A timeout means outcome unknown, not necessarily failure. Query provider/cloud o
 
 Recovery: stop competing writers, inspect provider activity, restore state only if necessary, run `plan`/refresh, and reconcile. Do not assume rerunning apply is harmless for every resource.
 
+Not every failed resource is tainted. A failed creation/provisioner can leave a tainted instance, an absent instance, a recorded partial object, or an unrecorded remote object, depending on Core/provider behavior. Read the diagnostics and next plan.
+
+If a backend write fails after remote changes, Terraform may write a local recovery snapshot such as `errored.tfstate`. Protect that file, stop automation, restore backend access, compare it with backend history, and follow the supported recovery/push procedure. Do not start a fresh apply from the older remote snapshot.
+
 ## 7. Refresh and Planning Semantics
 
 A normal plan usually refreshes managed objects before comparing them with configuration. Refresh updates Terraform's working view; state is persisted only by an operation that writes state.
@@ -96,6 +144,10 @@ A normal plan usually refreshes managed objects before comparing them with confi
 - **Refresh disabled/skipped:** may speed constrained workflows but risks decisions from stale state; use only with explicit rationale.
 
 Refresh cannot discover arbitrary unmanaged/orphan resources absent from state. Use cloud inventory, ownership tags, configuration databases, policy, or asset-management queries for that.
+
+Prefer `plan -refresh-only -out=refresh.tfplan`, review it, then `apply refresh.tfplan` when deliberately updating state. The legacy `terraform refresh` command effectively accepts a refresh-only update without a separate review gate.
+
+If a normal plan reports no changes after a manual edit, check the account, region, workspace, state key, `-refresh=false`, `ignore_changes`, computed/unmanaged attributes, provider read coverage, and whether the new value already matches code. A permission error is not proof that the remote object was deleted.
 
 ## 8. Drift Ownership and Detection
 
@@ -135,6 +187,17 @@ Import associates a remote object with an address; it does not automatically gua
 
 Import one remote object into exactly one Terraform address. Before bulk adoption, inventory dependencies and decide state/ownership boundaries; otherwise imports can institutionalize an unsafe monolith.
 
+An import block makes adoption reviewable as a plan:
+
+```hcl
+import {
+  to = aws_s3_bucket.audit
+  id = "example-existing-audit-bucket"
+}
+```
+
+This is a migration fragment; the destination resource and provider must also be configured. Import IDs are provider/resource-specific. CLI import updates state directly; declarative import participates in plan/apply. Configuration generation, where supported, is a starting point, not a tested module or a no-change guarantee.
+
 ## 10. Refactoring Without Recreation
 
 Changing an address—renaming a resource, switching `count` to `for_each`, or moving into a module—can appear as destroy/create.
@@ -142,6 +205,28 @@ Changing an address—renaming a resource, switching `count` to `for_each`, or m
 Prefer reviewed `moved` blocks for declarative migrations; use `terraform state mv` for controlled operational cases. Back up state and verify a no-destroy plan.
 
 `terraform state rm` removes management without deleting the remote object; use only with an explicit new owner or decommission plan.
+
+```hcl
+moved {
+  from = aws_s3_bucket.audit
+  to   = module.logging.aws_s3_bucket.audit
+}
+```
+
+Keep this migration in the configuration while supported consumers can still upgrade from the old address. A `moved` block changes addresses within one state's history; it does not move an object between two remote states.
+
+For a reviewed handoff without deletion:
+
+```hcl
+removed {
+  from = aws_s3_bucket.legacy
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+Remove the old resource configuration and define the new owner. Removing state while leaving the old resource declared makes a later plan try to create it again.
 
 ### Safe state-operation discipline
 
@@ -175,6 +260,8 @@ Define separate objectives:
 - **Deployment-control-plane RTO:** time to regain safe plan/apply capability.
 
 Test restore in isolation; a backup that has never produced a clean refresh/plan is not proven recovery.
+
+Restoring state does **not** restore database rows, VM disks, or deleted buckets. Use the workload's data-recovery procedure separately. Reverting Git also does not automatically undo a replacement, changed identifier, schema migration, or provider state-schema upgrade.
 
 ## 12. State Boundaries
 
@@ -210,6 +297,20 @@ Do not implement a custom backend when a supported managed backend satisfies req
 
 Test conditional writes, duplicate lock requests, stale locks, process crashes, retries, payload corruption, authorization boundaries, storage outages, and recovery—not only happy-path HTTP status codes. Verify exact protocol behavior against the pinned Terraform/OpenTofu version.
 
+### Protocol and safety boundary
+
+| Operation | Terraform HTTP backend contract |
+|---|---|
+| Read state | `GET` |
+| Update state | `POST` by default; configurable |
+| Purge state | `DELETE` |
+| Acquire/release lock | `LOCK` / `UNLOCK` by default, if configured |
+| Lock acquired | `200` |
+| Lock already held | `409` or `423` with holding-lock information |
+| Update while locked | Holding lock ID is carried as a query parameter |
+
+The server must validate lock ownership on writes and unlocks and commit state durably before acknowledging success. Do not assume Terraform supplies a generic ETag/compare-and-swap contract. Implement storage-side atomicity and fencing without inventing an incompatible client protocol. A lock expiry that lets an old writer resume can still lose updates.
+
 ## 14. Interview Questions
 
 **State is locked after a CI crash—what do you do?**
@@ -244,3 +345,47 @@ Lineage/serial, complete resource addresses and outputs, backend lock behavior, 
 - "Replication protects bytes; locking and conditional writes protect state history."
 - "Terraform refreshes known objects—it is not a complete cloud inventory system."
 - "A backup is only credible after a tested restore and clean reconciliation plan."
+
+## 16. Moving an Object Between States
+
+```text
+freeze source and destination writers
+→ back up both states and record addresses/remote IDs
+→ prepare destination configuration and provider identity
+→ remove source ownership without destroying
+→ import into destination using the recorded remote ID
+→ plan both states and their consumers
+→ resume only after the ownership handoff is verified
+```
+
+Use the supported platform/state-migration path when one exists. Do not assume `state mv` transfers directly between arbitrary remote backends; local snapshot flags are not a general remote-to-remote transaction.
+
+During the handoff there may be a temporary management gap. Keep all relevant writers frozen and preserve the remote object. If import fails, diagnose it and either finish the handoff or restore the source mapping/configuration through the reviewed rollback procedure. Never resume both owners.
+
+## 17. Backend Comparison
+
+| Backend | Locking and operational decision |
+|---|---|
+| Local | Local locking; team sharing, backup, and durable access remain your responsibility |
+| S3 | Opt-in native lockfile for supported clients; bucket versioning/IAM/KMS are separate controls |
+| Azure Blob (`azurerm`) | Blob lease locking; configure Azure identity, storage access, recovery, and private connectivity |
+| GCS | Supported state locking; configure object versioning, IAM, and encryption/recovery |
+| HTTP | Locking only when the endpoints implement it; correctness is the backend operator's responsibility |
+| HCP Terraform | Managed state and run controls; execution mode and governance features still need design |
+
+Backend-specific behavior is not interchangeable. A provider alias selects where workload resources run; it does not select a different state backend for each resource.
+
+## 18. Hard Gotchas and Quick Reference
+
+| Trap | Safe interpretation |
+|---|---|
+| Empty state and a huge create plan | First verify backend key/workspace; do not "fix" it by applying |
+| State restored from yesterday | Reconcile remote changes since yesterday before resuming |
+| New CI job cannot unlock S3 | Check `.tflock` delete permission separately from state write permission |
+| One object in two states | Two competing owners; locks do not protect across the states |
+| Remote-state outputs seem harmless | Backend credentials may allow reading the full producer snapshot |
+| Force-unlock succeeds | Only the lock was removed; cloud operations and drift may remain |
+| Refresh-only succeeds | State reflects reality; code and workload health may still be wrong |
+| Replicated backend is available | Durability is not proof of safe active-active writers |
+
+**Q: What is the minimum safe state design?** **A:** Durable storage, one coherent writer/lock path, encryption, least-privilege read/write identity, version history, audit, and a restore exercise with explicit RPO/RTO. Verify backend and CLI versions before applying these rules.

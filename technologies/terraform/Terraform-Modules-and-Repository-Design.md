@@ -97,6 +97,17 @@ Do not split so finely that every change requires a fragile chain of cross-state
 
 A module change that causes replacement is breaking even if HCL types remain compatible.
 
+### Source selection
+
+| Source | How to make selection reproducible |
+|---|---|
+| Local directory | Versioned with the consuming repository; changes can affect every local caller |
+| Registry module | Use the module `version` argument with an approved release |
+| Git module | Pin an immutable commit with the source's `ref`; `version` does not select Git revisions |
+| Downloaded archive | Use immutable approved artifacts and a verified distribution process |
+
+The dependency lock file does not lock remote module versions. `terraform init` installs modules; `terraform get` is the narrower module-download command, not a substitute for backend/provider initialization.
+
 ## 10. Testing Strategy
 
 - **Static:** `fmt`, `validate`, lint, policy, security scans.
@@ -107,6 +118,10 @@ A module change that causes replacement is breaking even if HCL types remain com
 - **Failure:** quota, permission, partial apply, deletion protection, and recovery.
 
 Snapshotting whole plan text is brittle; assert important invariants and actions.
+
+Native `terraform test` runs are separate from the production apply workflow. A run defaults to `command = apply` if no command is specified; real apply tests can create billable resources and require cleanup even after failure. `command = plan` avoids resource creation for that run, but real provider reads may still require credentials and access. Mock providers validate language/contracts, not IAM, quotas, retries, or cloud behavior.
+
+Run real tests in an isolated account/project with limited permissions, unique names, budgets, and cleanup ownership. Terraform attempts teardown, but interruptions or API failures can leave resources behind; inspect the test result and use a separate leak-detection process.
 
 ## 11. Zero-Downtime Migration Design
 
@@ -152,3 +167,145 @@ High-frequency reconciliation, application rollout logic, data-plane transaction
 - "Optimize modules for safe consumption, not maximum configurability."
 - "Cross-state outputs are APIs—keep them stable and minimal."
 - "A syntactically compatible module change can still be operationally breaking."
+
+## 14. Worked Upgrade: Keep Identity Stable
+
+Suppose a module used `terraform_data.worker[0]` and `[1]`, and the new contract uses `"api"` and `"batch"`.
+
+```hcl
+moved {
+  from = terraform_data.worker[0]
+  to   = terraform_data.worker["api"]
+}
+
+moved {
+  from = terraform_data.worker[1]
+  to   = terraform_data.worker["batch"]
+}
+```
+
+These are migration fragments for the module that owns the resources.
+
+- Derive the mapping from actual old inputs/state, not from alphabetical order.
+- Keep resource arguments unchanged in the address-only release.
+- Test an old deployed version to the candidate and inspect actions and output contracts.
+- Require no unintended create/delete/replace actions. A successful `validate` alone cannot prove this.
+- Keep moved history while older supported consumers may still upgrade; deleting it can break a consumer that skipped releases.
+
+### Practice: verify a move without cloud resources
+
+Use an empty scratch directory and a local backend. `terraform_data` is built into Terraform and does not create a cloud object.
+
+1. Save this first configuration as `main.tf`, then run `terraform init` and `terraform apply`. It creates two local-state instances.
+
+```hcl
+locals {
+  names = ["api", "batch"]
+}
+
+resource "terraform_data" "worker" {
+  count = length(local.names)
+  input = local.names[count.index]
+}
+```
+
+2. Replace the configuration in that scratch directory with the following and run `terraform plan`.
+
+```hcl
+resource "terraform_data" "worker" {
+  for_each = toset(["api", "batch"])
+  input    = each.key
+}
+
+moved {
+  from = terraform_data.worker[0]
+  to   = terraform_data.worker["api"]
+}
+
+moved {
+  from = terraform_data.worker[1]
+  to   = terraform_data.worker["batch"]
+}
+```
+
+3. Check that the plan maps both old addresses to the intended keys and proposes **zero adds, changes, or destroys**. Apply the move, then run another full plan and verify no changes.
+
+Removing the `moved` blocks before step 2 makes the address changes appear as deletions and creations. The example demonstrates address mapping only; a real provider can still require replacement when resource arguments also change. Clean up the scratch directory and its local state after practice.
+
+## 15. Worked Native Plan Test
+
+For a small root/module under test:
+
+```hcl
+variable "replicas" {
+  type    = number
+  default = 2
+}
+
+resource "terraform_data" "capacity" {
+  input = var.replicas
+}
+
+output "replicas" {
+  value = terraform_data.capacity.input
+}
+```
+
+Its `.tftest.hcl` test:
+
+```hcl
+run "approved_capacity" {
+  command = plan
+
+  variables {
+    replicas = 3
+  }
+
+  assert {
+    condition     = output.replicas == 3
+    error_message = "The module must preserve the requested replica count."
+  }
+}
+```
+
+This proves a small contract without touching a cloud. Real module tests should also reject invalid inputs, check security defaults, and verify migrations that could cause replacement. Do not treat this language-only test as proof of deployed capacity.
+
+## 16. Stack Interface and Deployment Design
+
+An output contract needs a named owner, stable meaning, allowed readers, compatibility policy, and a failure path.
+
+```text
+network publishes subnet IDs
+→ application consumes the approved interface
+→ database publishes endpoint/secret reference
+→ application rollout verifies real connectivity and health
+```
+
+Creation order is not sufficient: a known endpoint may not yet be reachable, DNS may be cached, or authorization may lag. Orchestration must handle readiness and retry without creating a circular infrastructure dependency.
+
+For a database endpoint migration, publish both old and new interfaces, migrate consumers by cohort, verify usage and replication/data correctness, then remove the old interface. Terraform does not coordinate multiple states transactionally.
+
+## 17. Hard Gotchas
+
+- **Every directory is not a stack:** a reusable child module has no independent state when called by a root.
+- **Every resource need not be a module:** abstraction is justified by a stable capability or invariant, not a universal DRY rule.
+- **Local module change is not version-isolated:** affected-stack discovery must include its callers.
+- **Provider blocks in children are legacy coupling:** credentials/regions belong at the root; pass aliases explicitly.
+- **Changing defaults can be breaking:** old consumers that omitted an input can now plan different infrastructure.
+- **Feature removal can be destructive:** `enabled = false` may destroy existing resources.
+- **Workspace selection is operational identity:** protect it like the account and backend key.
+- **Many small states are not automatically safer:** dependency fan-out can make ordinary changes require a fragile coordinated rollout.
+
+## 18. Quick Reference
+
+| Review item | What to verify |
+|---|---|
+| Deployment unit | Independently executable root, backend key, owner, and identity |
+| Reuse unit | Child module input/output/behavior contract |
+| Provider selection | Root configuration and explicit alias wiring |
+| Registry version | Approved module version; not the provider lock file |
+| Upgrade safety | Old-to-new plan plus representative real integration |
+| Identity migration | Moved history within a state; reviewed handoff between states |
+| Application readiness | Health/traffic/data verification outside mere resource creation |
+
+Version-dependent native-test and migration features must match the pinned Terraform CLI.
